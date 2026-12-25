@@ -390,11 +390,13 @@ function renderGauge(now) {
   const share = (100 * Math.abs(rate ?? 0)) / scale;
   byId('gauge-out').setAttribute('stroke-dasharray', `${(rate ?? 0) < 0 ? share : 0} 100`);
   byId('gauge-in').setAttribute('stroke-dasharray', `${(rate ?? 0) > 0 ? share : 0} 100`);
-  // Marks at every multiple of a round step. The dial is 180 units long, and each mark is half a unit wide.
-  const marks = (/** @type {string} */ id, /** @type {number} */ step) =>
-    byId(id).setAttribute('stroke-dasharray', `0.5 ${(90 * step) / scale - 0.5}`);
-  marks('gauge-major', roundUp(scale / 5));
-  marks('gauge-minor', roundUp(scale / 25));
+  /** Marks centred on every multiple of a round step. The dial is 180 units long. */
+  const marks = (/** @type {string} */ id, /** @type {number} */ step, /** @type {number} */ width) => {
+    byId(id).setAttribute('stroke-dasharray', `${width} ${(90 * step) / scale - width}`);
+    byId(id).setAttribute('stroke-dashoffset', String(width / 2));
+  };
+  marks('gauge-major', roundUp(scale / 5), 0.5);
+  marks('gauge-minor', roundUp(scale / 25), 0.9); // Gaps that cut the band into blocks of one small step.
   byId('gauge-pointer').toggleAttribute('hidden', rate === null);
   byId('gauge-pointer').setAttribute('transform', `rotate(${(90 * (rate ?? 0)) / scale} 160 164)`);
   byId('gauge-low').textContent = `−${short(scale)}%`;

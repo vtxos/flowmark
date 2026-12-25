@@ -209,3 +209,7 @@ Every Monday at 06:00 UTC, the Worker runs the same import as `npm run fetch:hol
 - **The next run repairs a failed one**, because it reads the whole month again. After three failures in a row, some sessions are lost for good.
 - **To try it locally**, start `npm run dev` and open `http://localhost:8787/cdn-cgi/local/scheduled`.
 - **To back up the balances**, run `npx wrangler d1 export DB --remote --table fund_holdings --no-schema --output data/backup.sql`. On the free plan, Cloudflare itself can only restore the last 7 days.
+
+## Fonts
+
+The page uses Space Mono and Inter, both under the [SIL Open Font License](public/fonts/LICENSE.txt).
