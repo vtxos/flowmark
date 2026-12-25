@@ -5,7 +5,7 @@ import { seedHoldings } from '../scripts/seed-holdings.ts';
 import { parseCsv, seed } from '../scripts/seed.ts';
 import { analyse, PERIODS } from '../src/demand.ts';
 import { call, countRows, env, getDemand } from './database.ts';
-import { pseudoRandom, recordsFrom, rowsFrom, SESSIONS, toCsv, toHoldingsCsv, wander } from './fixtures.ts';
+import { pseudoRandom, recordsFrom, rowsFrom, sessionRows, SESSIONS, toCsv, toHoldingsCsv, wander } from './fixtures.ts';
 
 const PRIVATE_CSV = 'data/flowmark-etf-sessions.csv';
 const HEADER = 'session_date,net_flow_usd';
@@ -76,7 +76,7 @@ test('the endpoint returns the latest 252 sessions, calculated from full history
   await seed(env.DB, toCsv(flows));
   const usd = new Map(flows.map((f) => [f.date, f.dailyFlowUsd]));
   for (const period of PERIODS) {
-    const { current, observations } = analyse(records, usd, period);
+    const { current, observations } = analyse(sessionRows(records), usd, period);
     const body = await getDemand(`?period=${period}`);
     assert.deepEqual(body, {
       period,

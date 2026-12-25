@@ -3,10 +3,10 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parseHoldings } from '../scripts/seed-holdings.ts';
 import { analyse, interpret, PERIODS, type FundRecord, type MetricName, type Period } from '../src/demand.ts';
-import { recordsFrom, SESSIONS, wander } from './fixtures.ts';
+import { recordsFrom, SESSIONS, sessionRows, wander } from './fixtures.ts';
 
 const run = (records: FundRecord[], period?: Period, usd: [string, number][] = []) => {
-  const { current, observations } = analyse(records, new Map(usd), period);
+  const { current, observations } = analyse(sessionRows(records), new Map(usd), period);
   assert.ok(current);
   return { current, observations };
 };
@@ -181,7 +181,7 @@ test('the gauge falls back to the latest complete session', () => {
   assert.equal(observations.length, 8);
   assert.deepEqual(observations.slice(6).map((o) => [o.totalHoldingsBtc, o.coverage.missing]), [[null, ['B']], [null, ['B']]]);
 
-  const none = analyse(recordsFrom({ A: ['missing', 'missing'] }), new Map());
+  const none = analyse(sessionRows(recordsFrom({ A: ['missing', 'missing'] })), new Map());
   assert.deepEqual([none.current, none.observations.length], [null, 2]);
 });
 

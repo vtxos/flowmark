@@ -4,6 +4,18 @@ import { isSynthetic, type FundRecord } from './demand.ts';
 /** Where the optional dollar flows come from. */
 export const USD_SOURCE = { name: 'Farside Investors', url: 'https://farside.co.uk/bitcoin-etf-flow-all-data/' };
 
+/**
+ * Reads one `SessionRow` per session, oldest first. The database adds up the balances because its time
+ * doesn't count towards the 10 ms of CPU that Cloudflare's free plan allows the Worker per request.
+ */
+export const SESSION_ROWS = `
+  SELECT session_date AS date, SUM(closing_sats) AS sats,
+    json_group_array(fund_id ORDER BY fund_id) FILTER (WHERE status = 'reported') AS funds,
+    json_group_object(fund_id, closing_sats) FILTER (WHERE status = 'reported') AS balances,
+    json_group_object(fund_id, status) FILTER (WHERE status <> 'reported') AS others,
+    json_group_array(DISTINCT source) AS sources
+  FROM fund_holdings GROUP BY session_date ORDER BY session_date`;
+
 export interface HoldingRow extends FundRecord {
   flowSats: number | null;
   flowUsd: number | null;
@@ -118,8 +130,10 @@ export async function fetchHoldings(db: D1Database, key: string | undefined, pau
     }
   }
   // If a balance has disappeared from the feed, keep the saved one.
+  const oldest = fetched.map((r) => r.date).sort()[0] ?? '';
   const { results } = await db
-    .prepare(`SELECT session_date AS date, fund_id AS fundId FROM fund_holdings WHERE status = 'reported'`)
+    .prepare(`SELECT session_date AS date, fund_id AS fundId FROM fund_holdings WHERE status = 'reported' AND session_date >= ?`)
+    .bind(oldest)
     .all<Pick<HoldingRow, 'date' | 'fundId'>>();
   const saved = new Set(results.map((r) => `${r.date} ${r.fundId}`));
   const rows = fetched.filter((r) => r.status === 'reported' || !saved.has(`${r.date} ${r.fundId}`));

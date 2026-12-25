@@ -18,6 +18,20 @@ export interface FundRecord {
   source: string;
 }
 
+/** One trading session's records, added up by `SESSION_ROWS`. The lists stay JSON text until they are needed. */
+export interface SessionRow {
+  date: string;
+  /** Sum of the reported closing balances, in satoshis. */
+  sats: number | null;
+  /** The funds that reported, sorted. */
+  funds: string;
+  /** Their closing balances in satoshis, by fund. */
+  balances: string;
+  /** The status of every other fund with a record. */
+  others: string;
+  sources: string;
+}
+
 export interface Reason {
   code:
     | 'insufficient_history'
@@ -91,50 +105,58 @@ const tooShort = (needed: number, index: number) =>
   unknown('insufficient_history', `Needs ${needed} closes, and only ${index + 1} ${index ? 'are' : 'is'} available up to this session.`);
 const inBtc = (sats: Metric): Metric => (sats.value === null ? sats : known(sats.value / SATS_PER_BTC));
 
-/** One trading session's closing balances, in satoshis. */
-interface Close {
-  date: string;
+/** One trading session's close. `funds` and `balances` are those of its `SessionRow`. */
+interface Close extends Pick<SessionRow, 'date' | 'funds' | 'balances'> {
   sources: string[];
-  balances: Map<string, number>;
   total: Metric;
   coverage: Coverage;
 }
+
+const NO_RECORDS: Omit<SessionRow, 'date'> = { sats: null, funds: '[]', balances: '{}', others: '{}', sources: '[]' };
 
 /**
  * One close per trading session, including sessions nobody reported. A fund is expected from its
  * first record until it is marked closed, so a gap in between counts as a missing report.
  */
-function closesFrom(records: readonly FundRecord[]): Close[] {
-  const byDate = Map.groupBy(records, (r) => r.date);
-  const dates = [...byDate.keys()].sort();
-  if (!dates.length) return [];
-  const expected = new Set<string>();
+function closesFrom(rows: readonly SessionRow[]): Close[] {
+  if (!rows.length) return [];
+  const byDate = new Map(rows.map((row) => [row.date, row]));
+  let expected: string[] = [];
+  let usual = '[]'; // `expected` as the database writes it.
 
-  return tradingSessions(dates[0], dates[dates.length - 1]).map((date, i) => {
-    const today = byDate.get(date) ?? [];
-    const closed = today.filter((r) => r.status === 'closed' && expected.delete(r.fundId)).map((r) => r.fundId);
-    const added = today.filter((r) => r.status !== 'closed' && !expected.has(r.fundId)).map((r) => r.fundId);
-    for (const fundId of added) expected.add(fundId);
-
-    const balances = new Map(today.flatMap((r) => (r.closingSats === null ? [] : [[r.fundId, r.closingSats]])));
-    const missing = [...expected].filter((fundId) => !balances.has(fundId)).sort();
-    const isComplete = balances.size > 0 && !missing.length;
+  return tradingSessions(rows[0].date, rows[rows.length - 1].date).map((date, i) => {
+    const { sats, funds, balances, others, sources } = byDate.get(date) ?? NO_RECORDS;
+    let reported = expected;
+    let [missing, added, closed]: string[][] = [[], [], []];
+    // Nearly every session has exactly the expected funds, so only the rest take any work.
+    if (funds !== usual || others !== '{}') {
+      reported = JSON.parse(funds);
+      const status: Record<string, FundRecord['status']> = JSON.parse(others);
+      const late = Object.keys(status).filter((id) => status[id] === 'missing');
+      closed = expected.filter((id) => status[id] === 'closed');
+      added = [...reported, ...late].filter((id) => !expected.includes(id)).sort();
+      expected = [...expected.filter((id) => !closed.includes(id)), ...added].sort();
+      missing = expected.filter((id) => !reported.includes(id));
+      usual = JSON.stringify(expected);
+    }
+    const isComplete = reported.length > 0 && !missing.length;
     return {
       date,
-      sources: [...new Set(today.map((r) => r.source))].sort(),
+      funds,
       balances,
+      sources: (JSON.parse(sources) as string[]).sort(),
       total: isComplete
-        ? known([...balances.values()].reduce((sum, sats) => sum + sats, 0))
+        ? known(sats!)
         : unknown(
             'missing_report',
-            balances.size ? `${missing.join(', ')} did not report a closing balance on ${date}.` : `No fund reported a closing balance on ${date}.`,
+            reported.length ? `${missing.join(', ')} did not report a closing balance on ${date}.` : `No fund reported a closing balance on ${date}.`,
           ),
       coverage: {
         status: isComplete ? 'complete' : 'incomplete',
-        reported: balances.size,
+        reported: reported.length,
         missing,
-        added: i ? added.sort() : [], // The first session is the starting point, not a change.
-        closed: closed.sort(),
+        added: i ? added : [], // The first session is the starting point, not a change.
+        closed,
       },
     };
   });
@@ -144,9 +166,10 @@ function closesFrom(records: readonly FundRecord[]): Close[] {
 function change(opening: Close, closing: Close): Metric {
   if (opening.total.value === null) return opening.total;
   if (closing.total.value === null) return closing.total;
-  const added = [...closing.balances.keys()].filter((id) => !opening.balances.has(id)).sort();
-  const closed = [...opening.balances.keys()].filter((id) => !closing.balances.has(id)).sort();
-  if (added.length || closed.length) {
+  if (opening.funds !== closing.funds) {
+    const [before, after]: string[][] = [JSON.parse(opening.funds), JSON.parse(closing.funds)];
+    const added = after.filter((id) => !before.includes(id));
+    const closed = before.filter((id) => !after.includes(id));
     const changes = [added.length && `added ${added.join(', ')}`, closed.length && `closed ${closed.join(', ')}`];
     return unknown(
       'coverage_changed',
@@ -171,13 +194,14 @@ export function interpret(rate: number | null, previous: number | null): string 
 
 function contributions(opening: Close | undefined, closing: Close, rate: number | null): FundContribution[] {
   const openingTotal = opening?.total.value;
-  return [...closing.balances]
+  const before: Record<string, number> = JSON.parse(opening?.balances ?? '{}');
+  return Object.entries<number>(JSON.parse(closing.balances))
     .map(([fundId, closingSats]) => {
       const closingBtc = closingSats / SATS_PER_BTC;
       if (rate === null || !openingTotal) {
         return { fundId, openingBtc: null, closingBtc, estimatedChangeBtc: null, contributionPp: null };
       }
-      const openingSats = opening!.balances.get(fundId)!;
+      const openingSats = before[fundId];
       return {
         fundId,
         openingBtc: openingSats / SATS_PER_BTC,
@@ -190,15 +214,15 @@ function contributions(opening: Close | undefined, closing: Close, rate: number 
 }
 
 /**
- * Demand rate, momentum and percentile for every trading session from the first record to the last.
+ * Demand rate, momentum and percentile for every trading session from the first row to the last.
  * A session's values depend only on that close and earlier ones.
  */
 export function analyse(
-  records: readonly FundRecord[],
+  rows: readonly SessionRow[],
   usdFlows: ReadonlyMap<string, number>,
   period: Period = 5,
 ): Pick<EtfDemand, 'current' | 'observations'> {
-  const closes = closesFrom(records);
+  const closes = closesFrom(rows);
   const changesOver = (span: number) =>
     closes.map((close, i) => (i < span ? tooShort(span + 1, i) : change(closes[i - span], close)));
 
@@ -233,14 +257,17 @@ export function analyse(
   });
   const usdOver = (span: number, i: number): Metric => {
     if (i < span - 1) return tooShort(span, i);
-    const dates = closes.slice(i - span + 1, i + 1).map((close) => close.date);
-    const absent = dates.find((date) => !usdFlows.has(date));
-    if (absent) return unknown('missing_usd_flow', `No dollar flow is loaded for ${absent}.`);
-    return known(dates.reduce((sum, date) => sum + usdFlows.get(date)!, 0));
+    let sum = 0;
+    for (const { date } of closes.slice(i - span + 1, i + 1)) {
+      const usd = usdFlows.get(date);
+      if (usd === undefined) return unknown('missing_usd_flow', `No dollar flow is loaded for ${date}.`);
+      sum += usd;
+    }
+    return known(sum);
   };
 
   const observations = closes.map(({ date, sources, coverage, total }, i): Observation => {
-    const metrics = Object.entries({
+    const metrics: Record<MetricName, Metric> = {
       totalHoldingsBtc: inBtc(total),
       estimatedDailyChangeBtc: inBtc(dailyChanges[i]),
       estimatedNetFlowBtc: inBtc(netFlows[i]),
@@ -250,14 +277,15 @@ export function analyse(
       percentile: percentiles[i],
       dailyFlowUsd: usdOver(1, i),
       periodFlowUsd: usdOver(period, i),
-    } satisfies Record<MetricName, Metric>);
-    return {
-      date,
-      sources,
-      coverage,
-      ...(Object.fromEntries(metrics.map(([name, { value }]) => [name, value])) as Record<MetricName, number | null>),
-      unavailable: Object.fromEntries(metrics.flatMap(([name, m]) => (m.value === null ? [[name, m.reason]] : []))),
     };
+    const values = {} as Record<MetricName, number | null>;
+    const unavailable: Observation['unavailable'] = {};
+    for (const name of Object.keys(metrics) as MetricName[]) {
+      const metric = metrics[name];
+      values[name] = metric.value;
+      if (metric.value === null) unavailable[name] = metric.reason;
+    }
+    return { date, sources, coverage, ...values, unavailable };
   });
 
   const t = closes.findLastIndex((close) => close.total.value !== null);

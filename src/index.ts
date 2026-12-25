@@ -1,31 +1,26 @@
-import { analyse, isSynthetic, PERIODS, type EtfDemand, type FundRecord, type Period } from './demand.ts';
-import { fetchHoldings, summarise, USD_SOURCE } from './holdings.ts';
+import { analyse, isSynthetic, PERIODS, type EtfDemand, type Period, type SessionRow } from './demand.ts';
+import { fetchHoldings, SESSION_ROWS, summarise, USD_SOURCE } from './holdings.ts';
 
 const DISPLAYED = 252;
 
 async function etfDemand(db: D1Database, period: Period): Promise<EtfDemand> {
-  // ponytail: reads every record, about 3,000 a year, and Cloudflare's free plan allows 10 ms of CPU per request.
-  // When that runs out, limit this to recent sessions, but carry over which funds were expected before them,
-  // or a fund that went silent would vanish.
-  const { results: records } = await db
-    .prepare(
-      `SELECT session_date AS date, fund_id AS fundId, status, closing_sats AS closingSats, source
-       FROM fund_holdings ORDER BY session_date, fund_id`,
-    )
-    .all<FundRecord>();
-  if (!records.length) return { period, isSynthetic: false, usdSources: [], current: null, observations: [] };
+  // ponytail: works out every session, about 250 a year. If that ever nears the free plan's 10 ms, limit it to
+  // the 545 sessions the page can need, but carry over which funds were expected before them, or a fund
+  // that went silent would vanish.
+  const { results: sessions } = await db.prepare(SESSION_ROWS).all<SessionRow>();
+  if (!sessions.length) return { period, isSynthetic: false, usdSources: [], current: null, observations: [] };
 
   const { results: flows } = await db
     .prepare(
       `SELECT session_date AS date, net_flow_usd AS usd
        FROM etf_daily WHERE session_date BETWEEN ? AND ? ORDER BY session_date`,
     )
-    .bind(records[0].date, records[records.length - 1].date)
+    .bind(sessions[0].date, sessions[sessions.length - 1].date)
     .all<{ date: string; usd: number }>();
-  const { current, observations } = analyse(records, new Map(flows.map((f) => [f.date, f.usd])), period);
+  const { current, observations } = analyse(sessions, new Map(flows.map((f) => [f.date, f.usd])), period);
   return {
     period,
-    isSynthetic: records.some((r) => isSynthetic(r.source)),
+    isSynthetic: observations.some((o) => o.sources.some(isSynthetic)),
     usdSources: flows.length ? [USD_SOURCE] : [],
     current,
     observations: observations.slice(-DISPLAYED),

@@ -1,7 +1,10 @@
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { formatHoldings } from '../scripts/seed-holdings.ts';
 import type { DailyFlow } from '../scripts/seed.ts';
 import { tradingSessions } from '../src/calendar.ts';
-import type { FundRecord } from '../src/demand.ts';
+import type { FundRecord, SessionRow } from '../src/demand.ts';
+import { SESSION_ROWS } from '../src/holdings.ts';
 
 /** Consecutive trading sessions for generated data. The first is a Tuesday after a holiday. */
 export const SESSIONS = tradingSessions('2024-01-02', '2026-12-23');
@@ -26,6 +29,17 @@ export const recordsFrom = (funds: Record<string, Close[]>, source = 'Synthetic 
       return [{ date: SESSIONS[i], fundId, status: isReported ? 'reported' : close, closingSats, source }];
     }),
   );
+
+/** Adds up records per session the way the Worker does, with the real table and query. */
+export function sessionRows(records: FundRecord[]): SessionRow[] {
+  const db = new DatabaseSync(':memory:');
+  db.exec(readFileSync('migrations/0003_fund_holdings.sql', 'utf8'));
+  const insert = db.prepare(
+    'INSERT INTO fund_holdings (session_date, fund_id, status, closing_sats, source) VALUES (?, ?, ?, ?, ?)',
+  );
+  for (const r of records) insert.run(r.date, r.fundId, r.status, r.closingSats, r.source);
+  return db.prepare(SESSION_ROWS).all() as unknown as SessionRow[];
+}
 
 export const toHoldingsCsv = (records: FundRecord[]) =>
   formatHoldings(records.map((r) => ({ ...r, flowSats: null, flowUsd: null, aumUsd: null })));

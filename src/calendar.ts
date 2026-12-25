@@ -69,7 +69,8 @@ export function isTradingSession(date: string): boolean {
 export function tradingSessions(first: string, last: string): string[] {
   const sessions: string[] = [];
   for (let time = Date.parse(first); time <= Date.parse(last); time += DAY) {
-    if (isTradingSession(iso(time))) sessions.push(iso(time));
+    const date = iso(time);
+    if (isTradingSession(date)) sessions.push(date);
   }
   return sessions;
 }
