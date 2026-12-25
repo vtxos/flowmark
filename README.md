@@ -174,7 +174,7 @@ npx wrangler d1 execute DB --remote --file data/holdings.sql
 npx wrangler deploy --secrets-file .dev.vars
 ```
 
-The last command also stores the API key as a secret. Dollar flows aren't copied, so the public page doesn't show any.
+The last command also stores the API key as a secret. Dollar flows aren't copied, so the public page doesn't show any. In its output, `env.DB` is labelled with the local database's ID. The deployed Worker uses `database_id`.
 
 ### Every change after that
 

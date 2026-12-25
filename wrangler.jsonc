@@ -15,8 +15,7 @@
     {
       "binding": "DB",
       "database_name": "flowmark",
-      // Placeholder until the database exists on Cloudflare. See "Deploy" in README.md.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "6466b96e-2f8a-4be3-8a4d-ab7afa1920be",
       // Names the local database. Never change it, or local development starts with an empty one.
       "preview_database_id": "00000000-0000-0000-0000-000000000000"
     }
