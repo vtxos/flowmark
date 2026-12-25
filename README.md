@@ -178,7 +178,10 @@ The last command also stores the API key as a secret. Dollar flows aren't copied
 
 ### Every change after that
 
-Connect the repository once. In the Cloudflare dashboard, open **Workers & Pages → flowmark → Settings → Builds → Connect**, pick `vtxos/flowmark` and enter:
+Connect the repository once:
+
+1. On GitHub, open the organisation's **Settings → GitHub Apps → Cloudflare Workers and Pages** and give the app access to `flowmark`.
+2. In the Cloudflare dashboard, open **Workers & Pages → flowmark → Settings → Builds → Connect**, pick `vtxos/flowmark` and enter:
 
 | Setting | Value |
 |---|---|
