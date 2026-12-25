@@ -80,9 +80,22 @@ export interface FundContribution {
   contributionPp: number | null;
 }
 
+/** Whether the net change was widespread or came from a few funds. */
+export interface Concentration {
+  /** Funds that moved in the same direction as the total. */
+  fundCount: number;
+  /** The one or two that moved most in that direction, largest first. */
+  topFunds: string[];
+  /** Their share of all the change in that direction. */
+  topSharePct: number;
+}
+
 export type Current = Observation & {
   interpretation: string;
+  /** Largest contribution first, whatever its direction. */
   funds: FundContribution[];
+  /** Null when the demand rate is unavailable or zero. */
+  concentration: Concentration | null;
 };
 
 /** Response body of GET /api/v1/etf-demand. */
@@ -210,7 +223,21 @@ function contributions(opening: Close | undefined, closing: Close, rate: number 
         contributionPp: ((closingSats - openingSats) / openingTotal) * 100,
       };
     })
-    .sort((a, b) => (b.contributionPp ?? 0) - (a.contributionPp ?? 0) || a.fundId.localeCompare(b.fundId));
+    .sort((a, b) => Math.abs(b.contributionPp ?? 0) - Math.abs(a.contributionPp ?? 0) || a.fundId.localeCompare(b.fundId));
+}
+
+/**
+ * Compares the top funds with others moving the same way, not with the net change. Funds moving the
+ * other way shrink the net, which could put a share of it above 100%.
+ */
+function concentrationOf(funds: readonly FundContribution[], rate: number | null): Concentration | null {
+  if (!rate) return null;
+  const moves = funds
+    .map(({ fundId, contributionPp }) => ({ fundId, size: (contributionPp ?? 0) * Math.sign(rate) }))
+    .filter(({ size }) => size > 0);
+  const top = moves.slice(0, 2);
+  const sum = (list: typeof moves) => list.reduce((total, { size }) => total + size, 0);
+  return { fundCount: moves.length, topFunds: top.map(({ fundId }) => fundId), topSharePct: (sum(top) / sum(moves)) * 100 };
 }
 
 /**
@@ -291,11 +318,13 @@ export function analyse(
   const t = closes.findLastIndex((close) => close.total.value !== null);
   if (t < 0) return { current: null, observations };
   const rate = rates[t].value;
+  const funds = contributions(closes[t - period], closes[t], rate);
   return {
     current: {
       ...observations[t],
       interpretation: interpret(rate, previousRates[t].value),
-      funds: contributions(closes[t - period], closes[t], rate),
+      funds,
+      concentration: concentrationOf(funds, rate),
     },
     observations,
   };

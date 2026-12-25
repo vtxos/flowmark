@@ -111,6 +111,7 @@ npx wrangler d1 execute DB --local --command "DELETE FROM fund_holdings"
 | Momentum | `D[t] − D[t−p]`, in percentage points | 11 |
 | Percentile | Rank of `D[t]` among the 252 rates just before it, with ties counting half | 258 |
 | Fund contribution | `100 × fund's BTC change / H[t−p]`, in percentage points | 6 |
+| Fund's own change | `100 × fund's BTC change / fund's BTC at t−p` | 6 |
 
 The gauge uses the latest session in which every expected fund reported. A comparison needs the same funds at both ends, so a launch or closure leaves the rate blank until both closes cover the same funds.
 
@@ -149,7 +150,13 @@ Each observation has these fields, unrounded:
 
 The codes are `insufficient_history`, `missing_report`, `coverage_changed`, `zero_opening_balance`, `comparison_unavailable` and `missing_usd_flow`.
 
-`current` adds `interpretation` and `funds`. Each fund has `fundId`, `openingBtc`, `closingBtc`, `estimatedChangeBtc` and `contributionPp`. The contributions add up to the demand rate.
+`current` adds:
+
+| Field | Meaning |
+|---|---|
+| `interpretation` | The direction of the rate, and how it compares with the previous one |
+| `funds` | `fundId`, `openingBtc`, `closingBtc`, `estimatedChangeBtc` and `contributionPp` for each fund. The largest contributions come first, whatever their direction. Together they add up to the demand rate |
+| `concentration` | How widespread the change was. `fundCount` funds moved in the same direction as the total. The one or two that moved most (`topFunds`) made up `topSharePct` percent of all the change in that direction. `null` when the rate is unavailable or zero |
 
 ## Deploy to Cloudflare
 

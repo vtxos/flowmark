@@ -390,6 +390,13 @@ function renderGauge(now) {
   const share = (100 * Math.abs(rate ?? 0)) / scale;
   byId('gauge-out').setAttribute('stroke-dasharray', `${(rate ?? 0) < 0 ? share : 0} 100`);
   byId('gauge-in').setAttribute('stroke-dasharray', `${(rate ?? 0) > 0 ? share : 0} 100`);
+  // Marks at every multiple of a round step. The dial is 180 units long, and each mark is half a unit wide.
+  const marks = (/** @type {string} */ id, /** @type {number} */ step) =>
+    byId(id).setAttribute('stroke-dasharray', `0.5 ${(90 * step) / scale - 0.5}`);
+  marks('gauge-major', roundUp(scale / 5));
+  marks('gauge-minor', roundUp(scale / 25));
+  byId('gauge-pointer').toggleAttribute('hidden', rate === null);
+  byId('gauge-pointer').setAttribute('transform', `rotate(${(90 * (rate ?? 0)) / scale} 160 164)`);
   byId('gauge-low').textContent = `−${short(scale)}%`;
   byId('gauge-high').textContent = `+${short(scale)}%`;
   byId('gauge-value').textContent = rate === null ? '—' : percent(rate);
@@ -417,10 +424,10 @@ function renderGauge(now) {
   };
   /** @type {[label: string, value: string, note: string][]} */
   const stats = [
-    ['Historical percentile', ...stat('percentile', (n) => `${n} of 100`, 'Ranked against the 252 rates before it')],
-    ['Momentum', ...stat('momentumPp', points, `The rate one period earlier was ${percent(previous ?? 0)}`)],
     [`Estimated ${period}-session net flow`, ...stat('estimatedNetFlowBtc', btcChange)],
     ['Total holdings', ...stat('totalHoldingsBtc', btc)],
+    ['Momentum', ...stat('momentumPp', points, `The rate one period earlier was ${percent(previous ?? 0)}`)],
+    ['Historical percentile', ...stat('percentile', (n) => `${n} of 100`, 'Ranked against the 252 rates before it')],
     ['Latest complete session', day(now.date), coverage(now)],
   ];
   byId('stats').replaceChildren(
@@ -430,26 +437,45 @@ function renderGauge(now) {
   );
 }
 
+/**
+ * Whether the change was widespread or came from a few funds.
+ * @param {Current} now
+ */
+function describeConcentration({ concentration, demandRatePct, funds }) {
+  if (!concentration) return '';
+  const { fundCount, topFunds, topSharePct } = concentration;
+  const isUp = (demandRatePct ?? 0) > 0;
+  const moved = `${fundCount} of ${funds.length} funds ${isUp ? 'rose' : 'fell'}`;
+  const names = topFunds.map((id) => FUND_NAMES[id] ?? id).join(' and ');
+  if (fundCount === topFunds.length) return `${moved}: ${names}.`;
+  const share = Math.round(topSharePct);
+  return `${moved}. ${names} accounted for ${share === 100 ? 'nearly all' : `an estimated ${share}%`} of the ${isUp ? 'accumulation' : 'withdrawals'}.`;
+}
+
 /** @param {Current} now */
 function renderFunds(now) {
   const { funds, demandRatePct, estimatedNetFlowBtc, sources } = now;
   const isKnown = demandRatePct !== null;
+  byId('concentration').textContent = describeConcentration(now);
+  byId('concentration').hidden = !now.concentration;
   byId('funds').hidden = !isKnown;
   byId('funds-sub').textContent = isKnown
-    ? 'Percentage points each fund adds to the demand rate, with its estimated change in BTC.'
+    ? 'Percentage points each fund adds to the demand rate, with its estimated change in BTC and as a percentage of its own holdings.'
     : `Contributions need a demand rate. ${reason(now, 'demandRatePct')}`;
   if (sources.includes('CryptoQuant')) byId('funds-sub').append(' CryptoQuant doesn’t cover every U.S. fund. At least MSBT and DEFI are left out.');
   const widest = Math.max(...funds.map((f) => Math.abs(f.contributionPp ?? 0))) || 1;
-  const row = (/** @type {string} */ name, /** @type {number} */ contribution, /** @type {number} */ change, /** @type {Node[]} */ ...bar) =>
-    html('li', {}, html('span', {}, html('strong', {}, name), html('small', {}, FUND_NAMES[name] ?? '')), html('span', { className: 'track' }, ...bar), html('span', {}, points(contribution), html('small', {}, btcChange(change))));
+  const row = (/** @type {string} */ name, /** @type {number} */ contribution, /** @type {string} */ change, /** @type {Node[]} */ ...bar) =>
+    html('li', {}, html('span', {}, html('strong', {}, name), html('small', {}, FUND_NAMES[name] ?? '')), html('span', { className: 'track' }, ...bar), html('span', {}, points(contribution), html('small', {}, change)));
   byId('funds').replaceChildren(
-    ...funds.map(({ fundId, contributionPp, estimatedChangeBtc }) => {
+    ...funds.map(({ fundId, contributionPp, estimatedChangeBtc, openingBtc }) => {
       const contribution = contributionPp ?? 0;
+      const change = estimatedChangeBtc ?? 0;
       const bar = html('i', { className: contribution < 0 ? 'out' : 'in' });
       bar.style.width = `${(50 * Math.abs(contribution)) / widest}%`;
-      return row(fundId, contribution, estimatedChangeBtc ?? 0, bar);
+      // A fund that held nothing has no percentage.
+      return row(fundId, contribution, `${btcChange(change)}${openingBtc ? ` (${percent((100 * change) / openingBtc)})` : ''}`, bar);
     }),
-    row('All funds', demandRatePct ?? 0, estimatedNetFlowBtc ?? 0),
+    row('All funds', demandRatePct ?? 0, `${btcChange(estimatedNetFlowBtc ?? 0)} (${percent(demandRatePct ?? 0)})`),
   );
 }
 
@@ -493,7 +519,7 @@ function render(next) {
   const { observations, isSynthetic, usdSources } = data;
   const latest = observations.at(-1);
   if (!latest) return show('empty');
-  const now = data.current ?? { ...latest, interpretation: 'Demand rate unavailable', funds: [] };
+  const now = data.current ?? { ...latest, interpretation: 'Demand rate unavailable', funds: [], concentration: null };
 
   byId('badge').textContent = isSynthetic ? 'Synthetic demo data' : `Data through ${day(latest.date)} · not live`;
   byId('badge').hidden = false;

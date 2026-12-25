@@ -32,8 +32,9 @@ test('the acceptance example', () => {
     code: 'insufficient_history',
     detail: 'Needs 258 closes, and only 11 are available up to this session.',
   });
-  assert.deepEqual(current.funds.map((f) => f.fundId), ['DEMO-B', 'DEMO-C', 'DEMO-A']);
-  for (const [i, expected] of [5 / 9, -10 / 9, -10].entries()) near(current.funds[i].contributionPp, expected);
+  assert.deepEqual(current.funds.map((f) => f.fundId), ['DEMO-A', 'DEMO-C', 'DEMO-B']);
+  for (const [i, expected] of [-10, -10 / 9, 5 / 9].entries()) near(current.funds[i].contributionPp, expected);
+  assert.deepEqual(current.concentration, { fundCount: 2, topFunds: ['DEMO-A', 'DEMO-C'], topSharePct: 100 });
 });
 
 for (const period of PERIODS) {
@@ -151,8 +152,24 @@ test('a zero opening balance gives a change in BTC but no rate', () => {
 test('unequal funds are weighted by their opening holdings', () => {
   const { current } = run(recordsFrom({ BIG: [900, 909], SMALL: [100, 80] }), 1);
   near(current.demandRatePct, -1.1); // The average of +1% and −20% would be −9.5%.
-  near(current.funds[0].contributionPp, 0.9);
-  near(current.funds[1].contributionPp, -2);
+  near(current.funds[0].contributionPp, -2);
+  near(current.funds[1].contributionPp, 0.9);
+});
+
+test('concentration compares the top two funds with every fund moving the same way as the total', () => {
+  const latest = (funds: Parameters<typeof recordsFrom>[0]) => run(recordsFrom(funds), 1).current.concentration;
+  // The net is −40, so UP must not count, and the top two make up 60 of the 80 that left.
+  const falling = latest({ A: [100, 65], B: [100, 75], C: [100, 80], UP: [100, 140] });
+  assert.deepEqual([falling?.fundCount, falling?.topFunds], [3, ['A', 'B']]);
+  near(falling?.topSharePct, 75);
+  const rising = latest({ A: [100, 95], B: [100, 101], C: [100, 106], D: [100, 103], SAME: [100, 100] });
+  assert.deepEqual([rising?.fundCount, rising?.topFunds], [3, ['C', 'D']]);
+  near(rising?.topSharePct, 90);
+  assert.deepEqual(latest({ A: [100, 110], B: [100, 100] }), { fundCount: 1, topFunds: ['A'], topSharePct: 100 });
+  // No direction to compare with, or no rate at all.
+  assert.equal(latest({ A: [100, 110], B: [100, 90] }), null);
+  assert.equal(latest({ A: [100], B: [100] }), null);
+  assert.equal(latest({ A: [0, 10] }), null);
 });
 
 test('a missing report gives null with a reason, never zero', () => {
