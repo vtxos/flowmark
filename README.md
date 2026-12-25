@@ -50,6 +50,7 @@ The deployed site does this by itself every Monday. **For a local database, repe
 - Later runs also update revised balances. A balance that disappears from the feed stays saved.
 - Each run saves a copy in `data/`. To rebuild the database, import the copies in date order with `npm run seed:holdings -- data/holdings-YYYY-MM-DD.csv`.
 - A run uses 132 of the 10,000 monthly credits.
+- A run asks for the newest 40 days. To load older ones from a paid plan, raise `DAYS` in [src/holdings.ts](src/holdings.ts) for one local run.
 - The plan is licensed for personal use only.
 
 ### From a file
@@ -154,7 +155,7 @@ The codes are `insufficient_history`, `missing_report`, `coverage_changed`, `zer
 
 `flowmark.vtxos.com` must belong to the same Cloudflare account as the Worker. To use another address, change `routes` in [wrangler.jsonc](wrangler.jsonc).
 
-Cloudflare's free plan is enough to start with. Its limit of 10 ms of CPU per request may get tight after a year or two of history.
+Cloudflare's free plan is enough. It allows 10 ms of CPU per request, and working out a year of sessions can take longer. The Worker therefore stores each finished answer in the `answers` table and works it out again only when the data or the code changes.
 
 ### The first time
 

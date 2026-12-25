@@ -9,14 +9,18 @@ import type { EtfDemand } from '../src/demand.ts';
 // A throwaway local D1 per test file, separate from the one `wrangler dev` uses.
 const state = mkdtempSync(join(tmpdir(), 'flowmark-test-'));
 const proxy = await getPlatformProxy<Env>({ persist: { path: state } });
-export const env: Env = { DB: proxy.env.DB, CRYPTOQUANT_API_KEY: 'test-key' };
+export const env: Env = {
+  DB: proxy.env.DB,
+  CRYPTOQUANT_API_KEY: 'test-key',
+  CF_VERSION_METADATA: { id: 'test-version', tag: '', timestamp: '' },
+};
 
 const migrations = readdirSync('migrations').sort().map((file) => readFileSync(join('migrations', file), 'utf8'));
 const statements = migrations.join('\n').split(';').filter((sql) => sql.trim());
 
 beforeEach(async () => {
   await env.DB.batch(
-    [...['etf_daily', 'fund_holdings'].map((table) => `DROP TABLE IF EXISTS ${table}`), ...statements].map(
+    [...['etf_daily', 'fund_holdings', 'answers'].map((table) => `DROP TABLE IF EXISTS ${table}`), ...statements].map(
       (sql) => env.DB.prepare(sql),
     ),
   );

@@ -105,6 +105,42 @@ test('a fund that silently stopped reporting stays flagged beyond the displayed 
   assert.ok(observations.every((o) => o.totalHoldingsBtc === null && o.coverage.missing[0] === 'GONE'));
 });
 
+test('an answer is reused until the data or the code changes', async (t) => {
+  const run = (sql: string) => env.DB.prepare(sql).run();
+  const isReused = async () => ((await getDemand()) as unknown) === 'stored';
+  const code = env.CF_VERSION_METADATA;
+  t.after(() => void (env.CF_VERSION_METADATA = code));
+  await seedHoldings(env.DB, toHoldingsCsv(recordsFrom({ AAA: wander(12), BBB: wander(12, 5_000) })));
+
+  const day = `session_date = '${SESSIONS[4]}'`;
+  const changes: [string, () => unknown][] = [
+    ['a revised balance', () => run('UPDATE fund_holdings SET closing_sats = closing_sats + 1 WHERE rowid = 3')],
+    ['two balances that trade places', () => run(`UPDATE fund_holdings SET closing_sats =
+      (SELECT SUM(closing_sats) FROM fund_holdings WHERE ${day}) - closing_sats WHERE ${day}`)],
+    ['a missing balance', () => run(`UPDATE fund_holdings SET status = 'missing', closing_sats = NULL WHERE rowid = 5`)],
+    ['a closed fund', () => run(`UPDATE fund_holdings SET status = 'closed' WHERE rowid = 5`)],
+    ['a new dollar flow', () => seed(env.DB, toCsv(rowsFrom([1])))],
+    ['a revised dollar flow', () => seed(env.DB, toCsv(rowsFrom([2])))],
+    ['new code', () => (env.CF_VERSION_METADATA = { ...code, id: 'next-version' })],
+  ];
+  for (const [name, change] of changes) {
+    await getDemand();
+    await run(`UPDATE answers SET body = '"stored"'`);
+    assert.ok(await isReused(), `before ${name}`);
+    await change();
+    assert.ok(!(await isReused()), name);
+  }
+  assert.equal(await countRows('answers'), 1);
+});
+
+test('an answer that can’t be stored is still given', async (t) => {
+  await seedHoldings(env.DB, toHoldingsCsv(recordsFrom({ AAA: wander(12) })));
+  const log = t.mock.method(console, 'error', () => {});
+  await env.DB.prepare(`CREATE TRIGGER full BEFORE INSERT ON answers BEGIN SELECT RAISE(ABORT, 'full'); END`).run();
+  assert.equal((await getDemand()).observations.length, 12);
+  assert.equal(log.mock.callCount(), 1);
+});
+
 test('an unsupported period is rejected', async () => {
   for (const period of ['2', '0', '', '5.0', 'abc']) {
     assert.equal((await call(`/api/v1/etf-demand?period=${period}`)).status, 400, period);

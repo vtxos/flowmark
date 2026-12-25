@@ -55,6 +55,8 @@ export async function saveHoldings(db: D1Database, rows: HoldingRow[]): Promise<
 
 const SOURCE = 'CryptoQuant';
 const API = 'https://api.cryptoquant.com/v1/btc/fund-data/digital-asset-holdings';
+/** The newest days each run asks for. The free plan has 30, but a paid one sends years, too much for one weekly run. */
+const DAYS = 40;
 /** Every U.S. spot Bitcoin ETF the feed covers. It leaves out at least MSBT and DEFI. */
 export const FUNDS = ['IBIT', 'FBTC', 'GBTC', 'BTC', 'BITB', 'ARKB', 'HODL', 'BTCO', 'BRRR', 'EZBC', 'BTCW'];
 
@@ -65,7 +67,7 @@ interface FeedDay {
 
 async function request(fundId: string, key: string, pause: number): Promise<FeedDay[]> {
   for (let attempt = 1; ; attempt++) {
-    const response = await fetch(`${API}?symbol=${fundId.toLowerCase()}&window=day&limit=1000`, {
+    const response = await fetch(`${API}?symbol=${fundId.toLowerCase()}&window=day&limit=${DAYS}`, {
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(15_000),
     });
@@ -112,7 +114,7 @@ function toRecords(fundId: string, feed: FeedDay[]): HoldingRow[] {
 }
 
 /**
- * Saves the balances the plan still offers, about a month, and returns what it saved. Every run reads
+ * Saves the balances of about the last month and returns what it saved. Every run reads
  * them all again, so the next one repairs a missed one. If a fund fails, the others are saved before
  * this throws, because the plan forgets old sessions for good.
  */

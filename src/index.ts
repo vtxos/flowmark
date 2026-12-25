@@ -3,28 +3,55 @@ import { fetchHoldings, SESSION_ROWS, summarise, USD_SOURCE } from './holdings.t
 
 const DISPLAYED = 252;
 
-async function etfDemand(db: D1Database, period: Period): Promise<EtfDemand> {
-  // ponytail: works out every session, about 250 a year. If that ever nears the free plan's 10 ms, limit it to
-  // the 545 sessions the page can need, but carry over which funds were expected before them, or a fund
-  // that went silent would vanish.
-  const { results: sessions } = await db.prepare(SESSION_ROWS).all<SessionRow>();
-  if (!sessions.length) return { period, isSynthetic: false, usdSources: [], current: null, observations: [] };
+/**
+ * Differs after any change to a balance, a status or a dollar flow. Multiplying by `rowid` ties each
+ * amount to its row, so amounts that trade places count as a change too.
+ */
+const DATA_VERSION = `(
+  SELECT COUNT(*) || ' ' || COUNT(*) FILTER (WHERE status = 'closed') || ' ' || IFNULL(SUM(closing_sats % 1000003 * rowid), 0)
+  FROM fund_holdings
+) || ' ' || (SELECT COUNT(*) || ' ' || IFNULL(SUM(net_flow_usd % 1000003 * rowid), 0) FROM etf_daily)`;
 
-  const { results: flows } = await db
-    .prepare(
-      `SELECT session_date AS date, net_flow_usd AS usd
-       FROM etf_daily WHERE session_date BETWEEN ? AND ? ORDER BY session_date`,
-    )
-    .bind(sessions[0].date, sessions[sessions.length - 1].date)
-    .all<{ date: string; usd: number }>();
+/**
+ * One period's answer, as JSON text. Working it out can take more than the 10 ms of CPU that Cloudflare's
+ * free plan allows per request, so it is stored, and only worked out again when the data or the code changes.
+ */
+async function etfDemand({ DB: db, CF_VERSION_METADATA: code }: Env, period: Period): Promise<string> {
+  const stored = await db
+    .prepare(`SELECT body FROM answers WHERE period = ? AND version = ? || ' ' || ${DATA_VERSION}`)
+    .bind(period, code.id)
+    .first<string>('body');
+  if (stored) return stored;
+
+  // A batch is one transaction, so the version belongs to exactly these sessions and flows.
+  const [sessions, flows, [{ version }]] = (
+    await db.batch([
+      db.prepare(SESSION_ROWS),
+      db.prepare(
+        `SELECT session_date AS date, net_flow_usd AS usd FROM etf_daily
+         WHERE session_date BETWEEN (SELECT MIN(session_date) FROM fund_holdings) AND (SELECT MAX(session_date) FROM fund_holdings)
+         ORDER BY session_date`,
+      ),
+      db.prepare(`SELECT ? || ' ' || ${DATA_VERSION} AS version`).bind(code.id),
+    ])
+  ).map(({ results }) => results) as [SessionRow[], { date: string; usd: number }[], [{ version: string }]];
+
+  // ponytail: works out every session, about 250 a year. If that ever fails, limit it to the 545 sessions the page
+  // can need, but carry over which funds were expected before them, or a fund that went silent would vanish.
   const { current, observations } = analyse(sessions, new Map(flows.map((f) => [f.date, f.usd])), period);
-  return {
+  const body = JSON.stringify({
     period,
     isSynthetic: observations.some((o) => o.sources.some(isSynthetic)),
     usdSources: flows.length ? [USD_SOURCE] : [],
     current,
     observations: observations.slice(-DISPLAYED),
-  };
+  } satisfies EtfDemand);
+  await db
+    .prepare('INSERT OR REPLACE INTO answers (period, version, body) VALUES (?, ?, ?)')
+    .bind(period, version, body)
+    .run()
+    .catch((error) => console.error('The answer could not be stored', error)); // It is still a good answer.
+  return body;
 }
 
 export default {
@@ -42,7 +69,9 @@ export default {
       return Response.json({ error: `period must be one of ${PERIODS.join(', ')}` }, { status: 400 });
     }
     try {
-      return Response.json(await etfDemand(env.DB, period), { headers: { 'Cache-Control': 'no-store' } });
+      return new Response(await etfDemand(env, period), {
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+      });
     } catch (error) {
       console.error('etf-demand query failed', error);
       return Response.json({ error: 'ETF demand data is unavailable' }, { status: 500 });

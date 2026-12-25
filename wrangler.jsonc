@@ -11,6 +11,8 @@
   "triggers": { "crons": ["0 6 * * MON"] },
   "secrets": { "required": ["CRYPTOQUANT_API_KEY"] },
   "observability": { "enabled": true },
+  // Tells stored answers of an earlier version apart.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "d1_databases": [
     {
       "binding": "DB",
