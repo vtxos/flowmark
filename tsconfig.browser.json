@@ -1,0 +1,11 @@
+{
+  // Separate because Cloudflare's global types conflict with the DOM's.
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": [],
+    "allowJs": true,
+    "checkJs": true
+  },
+  "include": ["public"]
+}

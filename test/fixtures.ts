@@ -1,0 +1,46 @@
+import { formatHoldings } from '../scripts/seed-holdings.ts';
+import type { DailyFlow } from '../scripts/seed.ts';
+import { tradingSessions } from '../src/calendar.ts';
+import type { FundRecord } from '../src/demand.ts';
+
+/** Consecutive trading sessions for generated data. The first is a Tuesday after a holiday. */
+export const SESSIONS = tradingSessions('2024-01-02', '2026-12-23');
+
+/** Dollar flows on consecutive trading sessions. */
+export const rowsFrom = (flows: number[]): DailyFlow[] =>
+  flows.map((dailyFlowUsd, i) => ({ date: SESSIONS[i], dailyFlowUsd }));
+
+export const toCsv = (rows: DailyFlow[]) =>
+  ['session_date,net_flow_usd', ...rows.map((r) => `${r.date},${r.dailyFlowUsd}`)].join('\n') + '\n';
+
+/** A closing balance in BTC, a record without one, or no record at all. */
+type Close = number | 'missing' | 'closed' | undefined;
+
+/** Each fund's closes on consecutive trading sessions. */
+export const recordsFrom = (funds: Record<string, Close[]>, source = 'Synthetic test data'): FundRecord[] =>
+  Object.entries(funds).flatMap(([fundId, closes]) =>
+    closes.flatMap((close, i): FundRecord[] => {
+      if (close === undefined) return [];
+      const isReported = typeof close === 'number';
+      const closingSats = isReported ? Math.round(close * 1e8) : null;
+      return [{ date: SESSIONS[i], fundId, status: isReported ? 'reported' : close, closingSats, source }];
+    }),
+  );
+
+export const toHoldingsCsv = (records: FundRecord[]) =>
+  formatHoldings(records.map((r) => ({ ...r, flowSats: null, flowUsd: null, aumUsd: null })));
+
+/** Repeatable whole numbers from -10,000 to 10,000. */
+export function pseudoRandom(count: number): number[] {
+  let x = 1;
+  return Array.from({ length: count }, () => {
+    x = (x * 48271) % 2147483647;
+    return (x % 20001) - 10000;
+  });
+}
+
+/** Repeatable balances that wander by up to 1% a session. */
+export function wander(count: number, start = 100_000): number[] {
+  let btc = start;
+  return pseudoRandom(count).map((n) => (btc = Math.round(btc * (1 + n / 1e6) * 1e8) / 1e8));
+}

@@ -1,0 +1,8 @@
+node_modules/
+.wrangler/
+dist/
+worker-configuration.d.ts
+# Holds the feed API key
+.dev.vars*
+# Private market data snapshot: never commit
+data/

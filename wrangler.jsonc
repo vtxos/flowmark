@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flowmark",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "./public", "run_worker_first": ["/api/*"] },
+  "routes": [{ "pattern": "flowmark.vtxos.com", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+  // Fetches new balances on Mondays at 06:00 UTC, before U.S. markets open.
+  "triggers": { "crons": ["0 6 * * MON"] },
+  "secrets": { "required": ["CRYPTOQUANT_API_KEY"] },
+  "observability": { "enabled": true },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "flowmark",
+      // Placeholder until the database exists on Cloudflare. See "Deploy" in README.md.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      // Names the local database. Never change it, or local development starts with an empty one.
+      "preview_database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}
