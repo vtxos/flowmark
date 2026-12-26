@@ -53,12 +53,19 @@ test('the endpoint answers for all 27 combinations with the readings of the othe
   const on = <Day extends { date: string }>(page: { observations: Day[] } | undefined, date: string) => page!.observations.find((day) => day.date === date)!;
   for (const periods of ALL_PERIODS) {
     const answer = await getIndex(queryOf(periods));
-    assert.deepEqual([answer.dataMode, answer.methodologyVersion, answer.periods, answer.weekEnding, answer.previousWeekEnding, answer.newestWeek], ['real', 2, periods, '2026-12-18', '2026-12-11', null]);
+    assert.deepEqual([answer.dataMode, answer.methodologyVersion, answer.periods, answer.weekEnding, answer.previousWeekEnding, answer.newestWeek], ['real', 3, periods, '2026-12-18', '2026-12-11', null]);
     const [etf, taker, onchain] = answer.inputs;
     assert.deepEqual(answer.inputs.map((input) => [input.name, input.weight, input.sources]), [['etf', 1 / 3, ['Test balances']], ['futures', 1 / 3, ['Test futures']], ['onchain', 1 / 3, ['Test chain']]]);
-    // The ETF page rounds its percentile to whole numbers. The other two scores and all three readings are the same numbers.
+    // All readings and scores are the same numbers. For ETFs, that is the percentile of the adjusted rate, with every step to it.
     const session = on(etfPage.get(periods.etf), etf.endDate);
-    assert.deepEqual([etf.value, Math.round(etf.score!), etf.history], [session.demandRatePct, session.percentile, { available: session.earlierRates, full: 252 }]);
+    assert.deepEqual([etf.value, etf.score, etf.history], [session.demandRatePct, session.adjustedPercentile, { available: session.earlierAdjusted, full: 252 }]);
+    const { unavailable, ...steps } = etf.adjustment!;
+    assert.deepEqual([Object.keys(steps).length, unavailable], [7, {}]);
+    for (const [step, value] of Object.entries(steps)) assert.equal(value, session[step as keyof typeof steps], step);
+    assert.equal(etf.isProvisional, session.provisional.includes('adjustedPercentile'));
+    assert.deepEqual([taker.adjustment, onchain.adjustment], [null, null]);
+    const lastWeek = on(etfPage.get(periods.etf), '2026-12-11');
+    assert.equal(etf.previousScore, lastWeek.adjustedPercentile);
     assert.equal(taker.value, on(futuresPage.get(periods.futures), taker.endDate).imbalancePct);
     assert.deepEqual([onchain.value, onchain.score], Array(2).fill(on(onchainPage.get(periods.onchain), onchain.endDate).score));
     assert.equal(onchain.previousScore, on(onchainPage.get(periods.onchain), '2026-12-11').score);

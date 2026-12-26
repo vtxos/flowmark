@@ -5,8 +5,9 @@ import { PERIODS, type SessionRow } from '../src/demand.ts';
 import { analyseDemandIndex, compose, labelOf, latestFriday, NAMES, type InputName, type Periods, type StoredInputs, type Week } from '../src/demand-index.ts';
 import { demoIndex } from '../src/demand-index-demo.ts';
 import type { FuturesDay } from '../src/futures.ts';
+import { rankAmong } from '../src/series.ts';
 import { analyseTransactions, PERIODS as ONCHAIN_PERIODS, type TransactionsDay } from '../src/transactions.ts';
-import { pseudoRandom, wander } from './fixtures.ts';
+import { pseudoRandom, stepsOf, wander, yearBefore } from './fixtures.ts';
 
 const DATES = calendarDays('2024-01-01', '2027-06-30');
 const SESSIONS = tradingSessions(DATES[0], DATES.at(-1)!);
@@ -31,7 +32,7 @@ const chainOf = (levels: number[], last = FRIDAY): TransactionsDay[] =>
   }));
 
 /** Uneven histories up to `last`, the same ones on every run. */
-const uneven = (last = FRIDAY, counts = { etf: 300, futures: 420, onchain: 430 }) => ({
+const uneven = (last = FRIDAY, counts = { etf: 560, futures: 420, onchain: 430 }) => ({
   etf: sessionsOf(wander(counts.etf).map((btc) => Math.round(btc * 1e8)), last),
   futures: takersOf(pseudoRandom(counts.futures + 7).slice(7).map((n) => n / 500), last),
   onchain: chainOf(pseudoRandom(counts.onchain + 31).slice(31).map((n) => n + 20_000), last),
@@ -47,7 +48,7 @@ const run = (rows: Partial<Rows>, periods = USUAL, friday = FRIDAY) => {
 };
 /** What the usual periods need for a Friday and nothing older, so that no earlier week can be shown instead. */
 const justEnough = (rows: Rows, friday = FRIDAY): Rows => {
-  const since = { etf: 258, futures: 370, onchain: 372 };
+  const since = { etf: 293, futures: 370, onchain: 372 };
   const from = (all: string[], name: InputName) => datesTo(all.filter((date) => date <= friday), all.findLast((date) => date <= friday)!, since[name])[0];
   return {
     etf: rows.etf.filter(({ date }) => date >= from(SESSIONS, 'etf')),
@@ -62,11 +63,9 @@ const near = (actual: number | null | undefined, expected: number, message = '')
   assert.ok(typeof actual === 'number' && Math.abs(actual - expected) < 1e-9, `${message} ${actual} ≠ ${expected}`);
 const plainRank = (value: number, others: number[]) =>
   (100 * (others.filter((other) => other < value).length + 0.5 * others.filter((other) => other === value).length)) / others.length;
-/** The rates and imbalances of these rows over 5 sessions or days, worked out the long way. NaN where a row is missing. */
-const ratesOf = (rows: SessionRow[], dates = datesTo(SESSIONS, rows.at(-1)!.date, 300)) => {
-  const closes = dates.map((date) => rows.find((row) => row.date === date)?.sats ?? NaN);
-  return closes.map((close, i) => (100 * (close - closes[i - 5])) / closes[i - 5]);
-};
+/** The adjusted rates and the imbalances of these rows over 5 sessions or days, worked out the long way. NaN where a row is missing. */
+const adjustedOf = (rows: SessionRow[], dates = datesTo(SESSIONS, rows.at(-1)!.date, 560)) =>
+  stepsOf(dates.map((date) => rows.find((row) => row.date === date)?.sats ?? NaN), 5).adjusted;
 const imbalancesOf = (rows: FuturesDay[], dates = datesTo(DATES, rows.at(-1)!.date, 420)) => {
   const total = (name: 'takerBuyUsd' | 'takerSellUsd', i: number) =>
     [0, 1, 2, 3, 4].reduce((sum, k) => sum + (rows.find((row) => row.date === dates[i - k])?.[name] ?? NaN), 0);
@@ -88,7 +87,11 @@ test('the example reads 70, High, 12 points up, and with ETFs at 1D 59, Typical,
   assert.deepEqual(oneDay.hero, [59, 'Typical', 60, -1]);
   assert.deepEqual([oneDay.inputs[0].previousScore, oneDay.inputs[0].score, oneDay.inputs[0].pointsChange], [60, 39, -7]);
   assert.deepEqual(oneDay.inputs.slice(1), usual.inputs.slice(1));
-  assert.ok(usual.inputs.every(({ history }) => history.available === history.full)); // So it isn't provisional.
+  assert.ok(usual.inputs.every(({ history, isProvisional }) => history.available === history.full && !isProvisional));
+  // Change in holdings, the one a period earlier, and what momentum makes of it where it usually changes by one point.
+  assert.deepEqual(PERIODS.map((etf) => read({ ...USUAL, etf }).inputs[0]).map(({ value, adjustment }) => [value, adjustment!.previousDemandRatePct, adjustment!.volatilityPp, adjustment!.adjustedRatePct!.toFixed(2)]), [
+    [-2, -3.5, 1, '-1.09'], [2, 0.5, 1, '2.91'], [-2, -0.5, 1, '-2.91'],
+  ]);
   assert.deepEqual(read(USUAL), usual);
 });
 
@@ -96,13 +99,14 @@ test('all 27 combinations follow the formulas on both Fridays, and each input on
   const rows = uneven();
   const total = (values: number[], end: number, period: number) => values.slice(end - period + 1, end + 1).reduce((a, b) => a + b);
   const closes = rows.etf.map((row) => row.sats!);
+  const steps = Object.fromEntries(PERIODS.map((period) => [period, stepsOf(closes, period)]));
   const [buys, sells] = [rows.futures.map((day) => day.takerBuyUsd!), rows.futures.map((day) => day.takerSellUsd!)];
   /** Reading and score of an input, worked out the long way. */
   const expected = {
     etf(period: number, back: number) {
-      const rate = (i: number) => (100 * (closes[i] - closes[i - period])) / closes[i - period];
+      const { rates, adjusted } = steps[period];
       const end = closes.length - 1 - 5 * back;
-      return [rate(end), plainRank(rate(end), Array.from({ length: 252 }, (_, k) => rate(end - 1 - k)))];
+      return [rates[end], plainRank(adjusted[end], adjusted.slice(end - 252, end))];
     },
     futures(period: number, back: number) {
       const imbalance = (i: number) => (100 * (total(buys, i, period) - total(sells, i, period))) / (total(buys, i, period) + total(sells, i, period));
@@ -161,17 +165,18 @@ test('only a Friday that is over in UTC ends a week', () => {
 
 test('ranks run from 0 to 100, ties count half, and unchanged histories are typical', () => {
   // The last value among those before it: `lower` below, `tied` equal and the rest above.
-  const levels = (count: number, lower: number, tied: number) => [...Array(lower).fill(1), ...Array(tied).fill(2), ...Array(count - lower - tied).fill(3), 2];
-  const closes = (rates: number[]) => rates.reduce((all, rate) => [...all, Math.round(all.at(-1)! * (1 + rate / 1e3))], [1e15]);
+  const levels = (count: number, lower: number, tied: number) => [...Array(lower).fill(-1), ...Array(tied).fill(0), ...Array(count - lower - tied).fill(1), 0];
+  // Momentum never turns a loss, a flat session and a gain into one another, whatever the 40 sessions before them were like.
+  const closes = (rates: number[]) => [...pseudoRandom(40).map((n) => n / 1e4), ...rates].reduce((all, rate) => [...all, Math.round(all.at(-1)! * (1 + rate / 1e3))], [1e15]);
   const oneDay: Periods = { etf: 1, futures: 1, onchain: 1 };
-  for (const [etf, day] of [[[0, 0], [0, 0]], [[252, 0], [365, 0]], [[63, 0], [73, 0]], [[100, 52], [150, 65]]]) {
-    const answer = run({ etf: sessionsOf(closes(levels(252, etf[0], etf[1]))), futures: takersOf(levels(365, day[0], day[1])), onchain: chainOf(levels(365, day[0], day[1])) }, oneDay);
+  for (const [etf, day] of [[[0, 0], [0, 0]], [[252, 0], [365, 0]], [[63, 0], [73, 0]], [[100, 52], [150, 65]], [[188, 2], [219, 0]]]) {
+    const onchain = chainOf(levels(365, day[0], day[1]).map((level) => level + 2));
+    const answer = run({ etf: sessionsOf(closes(levels(252, etf[0], etf[1]))), futures: takersOf(levels(365, day[0], day[1])), onchain }, oneDay);
     const [a, b] = [(100 * (etf[0] + etf[1] / 2)) / 252, (100 * (day[0] + day[1] / 2)) / 365];
-    // Equal rates of a balance in whole satoshis differ by a hair, so only the other two can tie here.
-    if (!etf[1]) near(answer.input('etf').score, a);
+    near(answer.input('etf').score, a);
     near(answer.input('futures').score, b);
     near(answer.input('onchain').score, b);
-    if (!etf[1]) near(answer.score, (a + 2 * b) / 3);
+    near(answer.score, (a + 2 * b) / 3);
   }
   const flat = run({ etf: sessionsOf(Array(300).fill(5e13)), futures: takersOf(Array(400).fill(0)), onchain: chainOf(Array(400).fill(7)) });
   assert.deepEqual([flat.score, flat.label, flat.previousScore, flat.change], [50, 'Typical', 50, 0]);
@@ -187,6 +192,30 @@ test('scores of 0, 50 and 100 are valid, and a real zero is not a missing score'
   }
   // One real zero counts in full.
   assert.equal(compose(USUAL, FRIDAY, { ...week(60), etf: week(0).etf }, week(60)).score, 40);
+});
+
+test('ETFs at 75, futures at 60 and on-chain at 45 make 60, and 15 more ETF points make 5 more', () => {
+  const etf = rankAmong(1.5, [...Array(188).fill(1), 1.5, 1.5, ...Array(62).fill(2)]);
+  const week = (scores: number[]) =>
+    Object.fromEntries(NAMES.map((name, i) => [name, { startDate: '', endDate: '', history: { available: 1, full: 1 }, sources: [], value: 0, score: scores[i] }])) as unknown as Week;
+  const { score, previousScore, change, inputs } = compose(USUAL, FRIDAY, week([etf + 15, 60, 45]), week([etf, 60, 45]));
+  assert.deepEqual([etf, previousScore, score, change, inputs.map((input) => input.pointsChange)], [75, 60, 65, 5, [5, 0, 0]]);
+});
+
+test('the same change in holdings scores lower after a stronger period than after a weaker one', () => {
+  const rows = uneven();
+  const [start, , , , , , , , , , end] = datesTo(SESSIONS, FRIDAY, 11);
+  // Only the close that opens the period before changes, so the latest rate is the same.
+  const after = (sats: number) => run({ etf: change(rows.etf, { [start]: { sats } }) });
+  const opening = rows.etf.at(-6)!.sats!;
+  const [weaker, stronger] = [after(Math.round(opening * 1.02)), after(Math.round(opening * 0.98))];
+  const [a, b] = [weaker, stronger].map(({ input }) => input('etf'));
+  assert.deepEqual([a.endDate, a.value, a.interpretation], [end, b.value, b.interpretation]);
+  assert.ok(a.adjustment!.previousDemandRatePct! < 0 && b.adjustment!.previousDemandRatePct! > 0);
+  assert.ok(a.adjustment!.adjustedRatePct! > b.adjustment!.adjustedRatePct!);
+  assert.ok(a.score! > b.score! + 1, `${a.score} ${b.score}`);
+  near(weaker.score! - stronger.score!, (a.score! - b.score!) / 3);
+  assert.deepEqual(weaker.inputs.slice(1), stronger.inputs.slice(1));
 });
 
 test('a score that is not between 0 and 100 leaves no index and moves no weight to the others', () => {
@@ -225,19 +254,26 @@ test('a high score keeps the sign of withdrawals and selling', () => {
 
 test('a score needs 80% of its history, and it is provisional until it has all of it', () => {
   for (const periods of ALL_PERIODS) {
-    const full = { etf: 252 + periods.etf + 1, futures: 365 + periods.futures, onchain: 365 + periods.onchain };
-    const least = { etf: 202 + periods.etf + 1, futures: 292 + periods.futures, onchain: full.onchain };
-    for (const [counts, available] of [[full, [252, 365, 365]], [least, [202, 292, 365]]] as const) {
+    // An adjusted rate needs two periods and 30 earlier momentum values, or 252 of them for a volatility with a full history.
+    const first = 2 * periods.etf + 1;
+    const full = { etf: first + 252 + 252, futures: 365 + periods.futures, onchain: 365 + periods.onchain };
+    const least = { etf: first + 30 + 202, futures: 292 + periods.futures, onchain: full.onchain };
+    for (const [counts, available, isProvisional] of [
+      [full, [252, 365, 365], [false, false, false]],
+      [{ ...full, etf: full.etf - 1 }, [252, 365, 365], [true, false, false]], // One earlier adjusted rate had 251.
+      [least, [202, 292, 365], [true, true, false]],
+    ] as const) {
       const answer = analyseDemandIndex(real(uneven(FRIDAY, counts)), periods, FRIDAY);
       assert.equal(typeof answer.score, 'number', JSON.stringify(periods));
       assert.deepEqual(answer.inputs.map(({ name, history }) => [name, history]), NAMES.map((name, i) => [name, { available: available[i], full: name === 'etf' ? 252 : 365 }]));
+      assert.deepEqual(answer.inputs.map((input) => input.isProvisional), isProvisional);
       // The week before has too few days or sessions, so only the change is missing.
       assert.deepEqual([answer.previousScore, answer.change, Object.keys(answer.unavailable)], [null, null, ['previousScore', 'change']]);
       const reasons = ['ETF history available for 197 of 252 sessions, and at least 202 are needed.', 'Futures history available for 285 of 365 days, and at least 292 are needed.', 'On-chain history available for 358 of 365 days, and all are needed.'];
-      assert.equal(answer.unavailable.change!.detail, reasons.slice(counts === full ? 2 : 0).join(' '));
+      assert.equal(answer.unavailable.change!.detail, reasons.slice(counts === least ? 0 : 2).join(' '));
     }
   }
-  const least = { etf: 208, futures: 297, onchain: 372 };
+  const least = { etf: 243, futures: 297, onchain: 372 };
   for (const [name, text] of [
     ['etf', 'ETF history available for 201 of 252 sessions, and at least 202 are needed.'],
     ['futures', 'Futures history available for 291 of 365 days, and at least 292 are needed.'],
@@ -246,16 +282,19 @@ test('a score needs 80% of its history, and it is provisional until it has all o
     const { score, label, unavailable, inputs } = analyseDemandIndex(real(uneven(FRIDAY, { ...least, [name]: least[name] - 1 })), USUAL, FRIDAY);
     assert.deepEqual([score, label, unavailable.score], [null, null, { code: 'missing_score', detail: text }]);
     assert.deepEqual(inputs.map((input) => [input.name, typeof input.score === 'number', input.weight]), NAMES.map((other) => [other, other !== name, 1 / 3]));
-    assert.equal(inputs.find((input) => input.name === name)!.unavailable.score!.code, 'insufficient_history');
+    const input = inputs.find((input) => input.name === name)!;
+    assert.deepEqual([input.unavailable.score!.code, input.isProvisional], ['insufficient_history', false]);
+    // The ETF page already shows this adjusted rate, but it doesn't count.
+    if (name === 'etf') assert.deepEqual([typeof input.value, typeof input.adjustment!.adjustedRatePct, input.adjustment!.earlierMomentum], ['number', 'number', 231]);
   }
 });
 
 test('a provisional score is the rank among the earlier values that exist', () => {
-  const rows = uneven(FRIDAY, { etf: 230, futures: 320, onchain: 430 });
-  const [rates, imbalances] = [ratesOf(rows.etf), imbalancesOf(rows.futures)];
+  const rows = uneven(FRIDAY, { etf: 260, futures: 320, onchain: 430 });
+  const [rates, imbalances] = [adjustedOf(rows.etf), imbalancesOf(rows.futures)];
   for (const [back, weekEnding] of [[0, FRIDAY], [1, '2026-12-11']] as const) {
     const answer = analyseDemandIndex(real(rows), USUAL, weekEnding);
-    for (const [name, values, end, count] of [['etf', rates, 299 - 5 * back, 252], ['futures', imbalances, 419 - 7 * back, 365]] as const) {
+    for (const [name, values, end, count] of [['etf', rates, 559 - 5 * back, 252], ['futures', imbalances, 419 - 7 * back, 365]] as const) {
       const earlier = values.slice(end - count, end).filter((value) => !Number.isNaN(value));
       const { score, history } = answer.inputs.find((input) => input.name === name)!;
       near(score, plainRank(values[end], earlier), `${name} ${weekEnding}`);
@@ -311,8 +350,8 @@ test('a gap in the history leaves out the values it touches, but never a part of
   const etf = change(rows.etf, { [session]: null });
   const futures = change(rows.futures, { [day]: { takerBuyUsd: null } });
   const answer = run({ etf, futures });
-  // A close belongs to two rates over five sessions, and a day to five imbalances.
-  for (const [name, values, available, full] of [['etf', ratesOf(etf), 250, 252], ['futures', imbalancesOf(futures), 360, 365]] as const) {
+  // A close belongs to three adjusted rates over five sessions, and a day to five imbalances.
+  for (const [name, values, available, full] of [['etf', adjustedOf(etf), 249, 252], ['futures', imbalancesOf(futures), 360, 365]] as const) {
     const earlier = values.slice(-1 - full, -1).filter((value) => !Number.isNaN(value));
     assert.deepEqual([earlier.length, answer.input(name).history], [available, { available, full }]);
     near(answer.input(name).score, plainRank(values.at(-1)!, earlier), name);
@@ -329,13 +368,13 @@ test('a changed set of funds is no history to compare with', () => {
   const rows = uneven();
   const joinedBy = (count: number) => rows.etf.map((row) => (row.date < datesTo(SESSIONS, FRIDAY, count)[0] ? row : { ...row, funds: '["A","B"]' }));
   const { score, input } = run({ etf: joinedBy(100) });
-  // Of the 100 closes with both funds, the first five have no rate, and the last one is the newest.
-  assert.deepEqual([score, typeof input('etf').value, input('etf').history], [null, 'number', { available: 94, full: 252 }]);
-  assert.equal(input('etf').unavailable.score!.detail, 'ETF history available for 94 of 252 sessions, and at least 202 are needed.');
-  const etf = joinedBy(230);
-  const rates = ratesOf(etf);
-  assert.deepEqual(run({ etf }).input('etf').history, { available: 224, full: 252 });
-  near(run({ etf }).input('etf').score, plainRank(rates.at(-1)!, rates.slice(-225, -1)));
+  // Of the 100 closes with both funds, the first ten have no momentum, the next 30 no volatility, and the last one is the newest.
+  assert.deepEqual([score, typeof input('etf').value, input('etf').history], [null, 'number', { available: 59, full: 252 }]);
+  assert.equal(input('etf').unavailable.score!.detail, 'ETF history available for 59 of 252 sessions, and at least 202 are needed.');
+  const etf = joinedBy(260);
+  const adjusted = adjustedOf(etf.slice(-260));
+  assert.deepEqual(run({ etf }).input('etf').history, { available: 219, full: 252 });
+  near(run({ etf }).input('etf').score, plainRank(adjusted.at(-1)!, adjusted.slice(-220, -1)));
 });
 
 test('zero denominators leave no score, and a zero reading is a reading', () => {

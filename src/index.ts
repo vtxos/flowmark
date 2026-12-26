@@ -1,4 +1,4 @@
-import { analyse, isSynthetic, PERIODS, type EtfDemand, type Period, type SessionRow } from './demand.ts';
+import { analyse, isSynthetic, METHOD as ETF_METHOD, PERIODS, type EtfDemand, type Period, type SessionRow } from './demand.ts';
 import { analyseDemandIndex, latestFriday } from './demand-index.ts';
 import { demoIndex } from './demand-index-demo.ts';
 import { analyseFutures, expectedDate as expectedFuturesDate, type FuturesDemand } from './futures.ts';
@@ -63,15 +63,16 @@ const etfDemand = (env: Env, period: Period) =>
       ])
     ).map(({ results }) => results) as [SessionRow[], { date: string; usd: number }[], [{ version: number }]];
 
-    // ponytail: works out every session, about 250 a year. If that ever fails, limit it to the 545 sessions the page
+    // ponytail: works out every session, about 250 a year. If that ever fails, limit it to the 797 sessions the page
     // can need, but carry over which funds were expected before them, or a fund that went silent would vanish.
-    const { current, observations } = analyse(sessions, new Map(flows.map((f) => [f.date, f.usd])), period);
+    const { current, observations } = analyse(sessions, new Map(flows.map((f) => [f.date, f.usd])), period, DISPLAYED);
     const answer: EtfDemand = {
       period,
+      method: ETF_METHOD,
       isSynthetic: observations.some((o) => o.sources.some(isSynthetic)),
       usdSources: flows.length ? [USD_SOURCE] : [],
       current,
-      observations: observations.slice(-DISPLAYED),
+      observations,
     };
     return { version, answer };
   });

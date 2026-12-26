@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { parseHoldings } from '../scripts/seed-holdings.ts';
-import { analyse, interpret, PERIODS, type FundRecord, type MetricName, type Period } from '../src/demand.ts';
-import { recordsFrom, SESSIONS, sessionRows, wander } from './fixtures.ts';
+import { analyse, interpret, multiplierOf, PERIODS, type FundRecord, type MetricName, type Period } from '../src/demand.ts';
+import { deviationOf } from '../src/series.ts';
+import { recordsFrom, SESSIONS, sessionRows, stepsOf, wander, yearBefore } from './fixtures.ts';
 
 const run = (records: FundRecord[], period?: Period, usd: [string, number][] = []) => {
   const { current, observations } = analyse(sessionRows(records), new Map(usd), period);
@@ -43,9 +44,13 @@ for (const period of PERIODS) {
     previousDemandRatePct: 2 * period + 1,
     momentumPp: 2 * period + 1,
     percentile: period + 203,
+    volatilityPp: 2 * period + 1 + 30,
+    multiplier: 2 * period + 1 + 30,
+    adjustedRatePct: 2 * period + 1 + 30,
+    adjustedPercentile: 2 * period + 1 + 30 + 202,
   };
-  test(`${period}D: rate from ${needed.demandRatePct} closes, momentum from ${needed.momentumPp}, percentile from ${needed.percentile}`, () => {
-    const { observations } = run(recordsFrom({ A: wander(300) }), period);
+  test(`${period}D: rate from ${needed.demandRatePct} closes, momentum from ${needed.momentumPp}, percentile from ${needed.percentile}, adjusted from ${needed.adjustedRatePct} and ${needed.adjustedPercentile}`, () => {
+    const { observations } = run(recordsFrom({ A: wander(560) }), period);
     for (const [metric, closes] of Object.entries(needed) as [MetricName, number][]) {
       observations.forEach((o, i) => {
         const isEnough = i + 1 >= closes;
@@ -53,8 +58,128 @@ for (const period of PERIODS) {
         assert.equal(o.unavailable[metric]?.code, isEnough ? undefined : 'insufficient_history');
       });
     }
+    // The volatility has a full history after 252 momentum values, and the ranking after 252 rates that were adjusted with one.
+    const full = { adjustedRatePct: 2 * period + 1 + 252, adjustedPercentile: 2 * period + 1 + 252 + 252 };
+    observations.forEach((o, i) => {
+      const expected = (['adjustedRatePct', 'adjustedPercentile'] as const).filter((metric) => i + 1 >= needed[metric] && i + 1 < full[metric]);
+      assert.deepEqual(o.provisional, expected, `${i + 1} closes`);
+      assert.deepEqual([o.earlierMomentum, o.earlierAdjusted], [2 * period, 2 * period + 30].map((first) => Math.max(0, Math.min(252, i - first))));
+    });
   });
 }
+
+test('momentum in the same direction strengthens a rate and against it softens it, by half at most', () => {
+  for (const [previous, rate, multiplier, adjusted] of [
+    [0.5, 2, '1.4526', '2.91'], [2, 2, '1.0000', '2.00'], [3.5, 2, '0.5474', '1.09'],
+    [-0.5, -2, '1.4526', '-2.91'], [-2, -2, '1.0000', '-2.00'], [-3.5, -2, '0.5474', '-1.09'],
+  ] as const) {
+    const found = multiplierOf(rate, rate - previous, 1);
+    assert.deepEqual([found.toFixed(4), (rate * found).toFixed(2)], [multiplier, adjusted]);
+    assert.equal(multiplierOf(-rate, previous - rate, 1), found);
+  }
+  for (const [rate, momentum, volatility, expected] of [
+    [2, 1e300, 1e-300, 1.5], [2, -1e300, 1e-300, 0.5], [-2, 1e300, 1e-300, 0.5], [-2, -40, 1, 1.5], // Extremes level off,
+    [0, 5, 1, 1], [0, -5, 1, 1], [5, 0, 1, 1], [5, 3, 0, 1], [0, 0, 0, 1], // and nothing to go by changes nothing.
+  ]) assert.equal(multiplierOf(rate, momentum, volatility), expected, `${rate} ${momentum} ${volatility}`);
+});
+
+test('the standard deviation divides by the number of values, and equal values have none', () => {
+  assert.equal(deviationOf([2, 4, 4, 4, 5, 5, 7, 9]), 2);
+  assert.equal(deviationOf([2, 4, 4, 4, 5, 5, 7, 9].map((value) => value + 2 ** 40)), 2);
+  assert.equal(deviationOf(Array(100).fill(0.1)), 0);
+  assert.equal(deviationOf([5, ...Array(252).fill(0.1), 7], 1, 253), 0);
+});
+
+test('each adjusted rate and its percentile only use what was known at that close', () => {
+  const closes: (number | 'missing')[] = wander(740);
+  closes[100] = closes[150] = 'missing'; // Each blanks three momentum values: its own, and those one and two periods later.
+  for (const period of PERIODS) {
+    const { rates, momentum, volatility, adjusted } = stepsOf(closes.map((close) => (close === 'missing' ? NaN : close)), period);
+    const { observations } = run(recordsFrom({ A: closes }), period);
+    observations.forEach((o, i) => {
+      const what = `${period}D at close ${i + 1}`;
+      const [earlierMomentum, earlier] = [yearBefore(momentum, i), yearBefore(adjusted, i)];
+      assert.deepEqual([o.earlierMomentum, o.earlierAdjusted], [earlierMomentum.length, earlier.length], what);
+      const rank = (100 * (earlier.filter((rate) => rate < adjusted[i]).length + earlier.filter((rate) => rate === adjusted[i]).length / 2)) / earlier.length;
+      for (const [metric, expected] of Object.entries({
+        volatilityPp: volatility[i],
+        multiplier: adjusted[i] / rates[i],
+        adjustedRatePct: adjusted[i],
+        adjustedPercentile: earlier.length < 202 || Number.isNaN(adjusted[i]) ? NaN : rank,
+      })) {
+        const actual = o[metric as MetricName];
+        if (Number.isNaN(expected)) assert.deepEqual([actual, typeof o.unavailable[metric as MetricName]?.code], [null, 'string'], `${metric} ${what}`);
+        else near(actual, expected, `${metric} ${what}`);
+      }
+      assert.ok(o.multiplier === null || (o.multiplier > 0.5 && o.multiplier < 1.5 && Math.sign(o.adjustedRatePct!) === Math.sign(o.demandRatePct!)));
+    });
+    // The last blank has to leave the history of the volatility, and then 252 rates have to be adjusted with a full one.
+    assert.equal(observations.findIndex((o) => o.adjustedPercentile !== null && !o.provisional.length), 150 + 2 * period + 1 + 252 + 252);
+  }
+});
+
+test('missing closes are left out of both histories, and nothing older fills them up', () => {
+  // At 1D, a run of missing closes takes away two values more than it is long.
+  const after = (missing: number) => run(recordsFrom({ A: wander(600).map((btc, i) => (i >= 590 - missing && i < 590 ? 'missing' : btc)) }), 1).current;
+  for (const [missing, available] of [[48, 202], [49, 201]]) {
+    const { earlierMomentum, earlierAdjusted, adjustedRatePct, adjustedPercentile, unavailable, provisional } = after(missing);
+    assert.deepEqual([earlierMomentum, earlierAdjusted, typeof adjustedRatePct, adjustedPercentile !== null], [available, available, 'number', available === 202]);
+    assert.deepEqual(provisional, available === 202 ? ['adjustedRatePct', 'adjustedPercentile'] : ['adjustedRatePct']);
+    assert.equal(unavailable.adjustedPercentile?.detail, available === 202 ? undefined : 'Needs at least 202 of the 252 earlier adjusted readings, and only 201 are available.');
+  }
+  for (const [missing, available] of [[220, 30], [221, 29]]) {
+    const { earlierMomentum, demandRatePct, momentumPp, unavailable, ...rest } = after(missing);
+    assert.deepEqual([earlierMomentum, typeof demandRatePct, typeof momentumPp], [available, 'number', 'number']); // The plain figures stay.
+    const reason = { code: 'insufficient_history', detail: 'Needs at least 30 of the 252 earlier momentum values, and only 29 are available.' };
+    for (const metric of ['volatilityPp', 'multiplier', 'adjustedRatePct'] as const) {
+      assert.deepEqual([typeof rest[metric], unavailable[metric]], available === 30 ? ['number', undefined] : ['object', reason], metric);
+    }
+  }
+});
+
+test('without any variation in past momentum the multiplier stays at 1 and the answer says so', () => {
+  const doubling = Array.from({ length: 40 }, (_, i) => 2 ** i / 1e8);
+  const tripled = [...doubling, (3 * 2 ** 39) / 1e8];
+  const reason = { code: 'no_variation', detail: 'Past momentum had no variation, so the multiplier stays at 1.' };
+  const { observations } = run(recordsFrom({ A: [...tripled, (4 * 2 ** 39) / 1e8] }), 1);
+  assert.deepEqual(
+    [31, 32, 39, 40].map((i) => observations[i]).map((o) => [o.demandRatePct, o.momentumPp, o.volatilityPp, o.multiplier, o.adjustedRatePct, o.fallback]),
+    [[100, 0, null, null, null, null], [100, 0, 0, 1, 100, reason], [100, 0, 0, 1, 100, reason], [200, 100, 0, 1, 200, reason]],
+  );
+  // That jump is variation, so it counts from the next session on.
+  assert.ok(observations[41].volatilityPp! > 0 && observations[41].multiplier! < 1);
+  assert.equal(observations[41].fallback, null);
+});
+
+test('flat holdings stay a real zero, whatever came before', () => {
+  for (const before of [120_000, 80_000]) {
+    const { current } = run(recordsFrom({ A: [...wander(60), before, 100_000, 100_000] }), 1);
+    assert.deepEqual([current.demandRatePct, current.multiplier, current.adjustedRatePct, current.fallback, current.interpretation], [0, 1, 0, null, 'Flat holdings']);
+    assert.ok(current.momentumPp && current.volatilityPp);
+  }
+  const { current, observations } = run(recordsFrom({ A: [...fill(290, 100), 'missing', ...fill(12, 100)] }));
+  assert.deepEqual([current.volatilityPp, current.multiplier, current.adjustedRatePct, current.adjustedPercentile, current.fallback?.code], [0, 1, 0, 50, 'no_variation']);
+  // Without a rate there is no multiplier that could be explained.
+  assert.deepEqual([observations[290].volatilityPp, observations[290].multiplier, observations[290].fallback], [0, null, null]);
+});
+
+test('no balance, however extreme, gives anything but a number or a reason', () => {
+  const [first, ...rest] = sessionRows(recordsFrom({ A: wander(340) }));
+  for (const [sats, codes] of [[0, ['zero_opening_balance']], [1, []], [9e15, []], [NaN, ['not_finite']], [Infinity, ['not_finite']]] as const) {
+    for (const period of PERIODS) {
+      const rows = [first, ...rest.map((row, i) => (i === 289 ? { ...row, sats } : row))];
+      const { current, observations } = analyse(rows, new Map(), period);
+      // JSON has no NaN and no Infinity.
+      assert.deepEqual(JSON.parse(JSON.stringify([current, observations])), [current, observations]);
+      const touched = [290, 290 + period, 290 + 2 * period].map((i) => observations[i]);
+      for (const [k, o] of touched.entries()) {
+        const code = k === 0 && sats === 0 ? undefined : codes[0]; // It can be a closing balance.
+        assert.deepEqual([o.unavailable.multiplier?.code, o.unavailable.adjustedRatePct?.code, o.unavailable.adjustedPercentile?.code], Array(3).fill(code), `${sats} ${period}D ${k}`);
+        assert.ok(code || (o.multiplier! >= 0.5 && o.multiplier! <= 1.5));
+      }
+    }
+  }
+});
 
 test('the percentile counts lower rates in full and ties at half', () => {
   // Swinging between 100 and 110 BTC gives daily rates of +10% and −9.09% in turn.
@@ -108,7 +233,7 @@ test('later sessions never change earlier results', () => {
   const records = recordsFrom({ A: wander(400), B: wander(400, 5_000) });
   const all = run(records).observations;
   const upTo = (count: number) => run(records.filter((r) => r.date < SESSIONS[count])).observations;
-  for (const count of [6, 11, 258, 300]) assert.deepEqual(upTo(count), all.slice(0, count));
+  for (const count of [6, 11, 41, 243, 258, 300]) assert.deepEqual(upTo(count), all.slice(0, count));
 });
 
 test('interpretations cover both directions, reversals, flat holdings and unchanged rates', () => {
@@ -270,6 +395,13 @@ test('the percentile only counts rates of the same funds', () => {
   assert.equal(observations[256].unavailable.percentile!.detail, 'Needs at least 202 of the 252 earlier rates, and only 1 is available.');
   const rates = observations.map((o) => o.demandRatePct!);
   assert.equal(observations[457].percentile, Math.round((100 * rates.slice(255, 457).filter((rate) => rate < rates[457]).length) / 202));
+
+  // Volatility and the adjusted percentile start again as well.
+  assert.deepEqual([249, 250, 260, 261, 289, 290, 291, 491, 492].map((i) => observations[i]).map((o) => [o.earlierMomentum, o.volatilityPp !== null, o.earlierAdjusted, o.adjustedPercentile !== null]), [
+    [239, true, 209, true], [0, false, 0, false], [0, false, 0, false], [1, false, 0, false], [29, false, 0, false], [30, true, 0, false], [31, true, 1, false], [231, true, 201, false], [232, true, 202, true],
+  ]);
+  const adjusted = observations.map((o) => o.adjustedRatePct!);
+  near(observations[492].adjustedPercentile, (100 * adjusted.slice(290, 492).filter((rate) => rate < adjusted[492]).length) / 202);
 });
 
 test('dollar flows are summed over the period, or null when a session has none', () => {

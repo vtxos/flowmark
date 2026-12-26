@@ -1,4 +1,4 @@
-// What the calculations share: chart ranges, sums over a period, ranks, and why a value is missing.
+// What the calculations share: chart ranges, sums over a period, ranks, deviations, and why a value is missing.
 import { calendarDays } from './calendar.ts';
 
 /** Calendar days in each chart range. */
@@ -11,6 +11,8 @@ export interface Reason {
     | 'missing_report'
     | 'coverage_changed'
     | 'zero_opening_balance'
+    | 'no_variation'
+    | 'not_finite'
     | 'missing_usd_flow'
     | 'missing_input'
     | 'no_volume'
@@ -36,14 +38,28 @@ export const tooShort = (needed: number, index: number): Reason =>
 export const combine = (a: Metric, b: Metric, calculate: (a: number, b: number) => Metric): Metric =>
   typeof a !== 'number' ? a : typeof b !== 'number' ? b : calculate(a, b);
 
-/** How a value ranks among others, from 0 below all of them to 100 above them all. Ties count half. */
-export function rankAmong(value: number, others: readonly number[]): number {
+/** How a value ranks among others, or a range of them, from 0 below all of them to 100 above them all. Ties count half. */
+export function rankAmong(value: number, others: readonly number[], from = 0, to = others.length): number {
   let [lower, tied] = [0, 0];
-  for (const other of others) {
-    if (other < value) lower++;
-    else if (other === value) tied++;
+  for (let i = from; i < to; i++) {
+    if (others[i] < value) lower++;
+    else if (others[i] === value) tied++;
   }
-  return (100 * (lower + 0.5 * tied)) / others.length;
+  return (100 * (lower + 0.5 * tied)) / (to - from);
+}
+
+/**
+ * The population standard deviation of a range of values. Measuring from the first one keeps it exact far away from zero,
+ * and gives exactly zero if all are equal.
+ */
+export function deviationOf(values: readonly number[], from = 0, to = values.length): number {
+  const first = values[from];
+  let sum = 0;
+  let squares = 0;
+  for (let i = from; i < to; i++) sum += values[i] - first;
+  const mean = sum / (to - from);
+  for (let i = from; i < to; i++) squares += (values[i] - first - mean) ** 2;
+  return Math.sqrt(squares / (to - from));
 }
 
 /** Earlier values that a rank needs at least: 80% of a full history. With fewer than all of them, it is provisional. */

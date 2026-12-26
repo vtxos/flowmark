@@ -1,5 +1,5 @@
 import { calendarDays, tradingSessions } from './calendar.ts';
-import { demandRates, interpret, LOOKBACK, type Period as MarketPeriod, type SessionRow } from './demand.ts';
+import { demandReadings, interpret, LOOKBACK, plain, type MetricName, type Observation, type Period as MarketPeriod, type SessionRow } from './demand.ts';
 import { takerFlows, type FuturesDay } from './futures.ts';
 import { combine, fill, leastOf, rankAmong, unknown, type Metric, type Reason } from './series.ts';
 import { analyseTransactions, labelOf as pressureOf, METHOD, type Period as OnchainPeriod, type TransactionsDay } from './transactions.ts';
@@ -8,7 +8,7 @@ import { analyseTransactions, labelOf as pressureOf, METHOD, type Period as Onch
  * The version of the method: which scores count, how much, what each is ranked against, and the labels. Raise it with
  * each change, also with one to a calculation that gives a score.
  */
-export const VERSION = 2;
+export const VERSION = 3;
 
 /** The period of each input, in trading sessions for ETFs and in completed UTC days for the others. */
 export interface Periods {
@@ -51,6 +51,10 @@ export function latestFriday(now: number): string {
   return shift(yesterday.toISOString().slice(0, 10), -((yesterday.getUTCDay() + 2) % 7));
 }
 
+const STEPS = ['previousDemandRatePct', 'momentumPp', 'volatilityPp', 'multiplier', 'adjustedRatePct'] as const satisfies MetricName[];
+/** How momentum turns the change in ETF holdings into the rate that is ranked, with the names of the ETF endpoint. */
+export type Adjustment = Pick<Observation, (typeof STEPS)[number] | 'earlierMomentum' | 'fallback' | 'unavailable'>;
+
 /** One input at the end of one week. */
 export interface Reading {
   /** First and last session or day of its period. */
@@ -58,8 +62,12 @@ export interface Reading {
   endDate: string;
   /** How many earlier values the score is ranked against, and how many a full history has. With fewer, it is provisional. */
   history: { available: number; full: number };
+  /** Whether there is a score that lacks a part of its history, or is ranked against values that do. */
+  isProvisional: boolean;
   sources: string[];
   value: Metric;
+  /** Null for the inputs that are ranked by their value itself. */
+  adjustment: Adjustment | null;
   score: Metric;
 }
 export type Week = Record<InputName, Reading>;
@@ -73,7 +81,7 @@ export function windowOf(name: InputName, period: number, friday: string) {
 
 const PARTS = ['value', 'score', 'previousScore', 'pointsChange'] as const;
 type Part = (typeof PARTS)[number];
-export type Input = Pick<Reading, 'startDate' | 'endDate' | 'history' | 'sources'> & {
+export type Input = Pick<Reading, 'startDate' | 'endDate' | 'history' | 'isProvisional' | 'sources' | 'adjustment'> & {
   name: InputName;
   weight: number;
   /** What the value is measured in. Its sign is kept, because even a high score can stand for withdrawals or selling. */
@@ -133,12 +141,12 @@ export function compose(periods: Periods, weekEnding: string, now: Week, before:
     change,
     unavailable,
     inputs: NAMES.map((name) => {
-      const { startDate, endDate, history, sources, value } = now[name];
+      const { startDate, endDate, history, isProvisional, sources, value, adjustment } = now[name];
       const [own, earlier] = [checked(now[name].score), checked(before[name].score)];
       const parts = { value, score: own, previousScore: earlier, pointsChange: combine(own, earlier, (a, b) => (a - b) / NAMES.length) };
       const { unit, describe } = INPUTS[name];
       const interpretation = typeof value === 'number' ? describe(value) : null;
-      return fill({ name, weight: 1 / NAMES.length, unit, startDate, endDate, interpretation, history, sources }, PARTS, (part) => parts[part]);
+      return fill({ name, weight: 1 / NAMES.length, unit, startDate, endDate, interpretation, history, isProvisional, sources, adjustment }, PARTS, (part) => parts[part]);
     }),
   };
 }
@@ -169,18 +177,27 @@ interface Series {
   available(i: number): number;
   /** Only asked for when there is a value and enough earlier ones. */
   score(i: number): Metric;
+  /** Only the ETFs have these two. The first tells whether a score is ranked against values with a short history. */
+  isProvisional?(i: number): boolean;
+  adjustment?(i: number): Adjustment | null;
 }
 
-/** The score is the rank of a value among the earlier ones. */
-const ranked = (values: readonly Metric[], earlier: (i: number) => number[]): Pick<Series, 'value' | 'available' | 'score'> => ({
-  value: (i) => values[i],
-  available: (i) => earlier(i).length,
-  score: (i) => rankAmong(values[i] as number, earlier(i)),
-});
-
+/** The change in holdings is the value, but its score is the rank of what momentum makes of it, as on the ETF page. */
 function etfSeries(rows: readonly SessionRow[], period: MarketPeriod): Series {
-  const { dates, rates, earlier } = demandRates(rows, period);
-  return { last: dates.at(-1), indexOf: (date) => dates.indexOf(date), ...ranked(rates, earlier) };
+  const { closes, earlierAdjusted, session } = demandReadings(rows, period);
+  return {
+    last: closes.at(-1)?.date,
+    indexOf: (date) => closes.findIndex((close) => close.date === date),
+    value: (i) => closes[i] && plain(session(i).metrics.demandRatePct),
+    available: earlierAdjusted.count,
+    score: (i) => plain(session(i).metrics.adjustedPercentile),
+    isProvisional: (i) => session(i).provisional.includes('adjustedPercentile'),
+    adjustment(i) {
+      if (!closes[i]) return null;
+      const { metrics, earlierMomentum, fallback } = session(i);
+      return fill({ earlierMomentum, fallback }, STEPS, (step) => plain(metrics[step]));
+    },
+  };
 }
 
 /** Where a UTC day is, counted from the first stored one. */
@@ -193,7 +210,8 @@ const before = <Entry>(entries: readonly Entry[], i: number, count: number): Ent
 
 function futuresSeries(rows: readonly FuturesDay[], period: MarketPeriod): Series {
   const { imbalancePct } = takerFlows(rows, period).flows;
-  return { ...daily(rows), ...ranked(imbalancePct, (i) => before(imbalancePct, i, FUTURES_LOOKBACK).filter((value) => typeof value === 'number')) };
+  const earlier = (i: number) => before(imbalancePct, i, FUTURES_LOOKBACK).filter((value) => typeof value === 'number');
+  return { ...daily(rows), value: (i) => imbalancePct[i], available: (i) => earlier(i).length, score: (i) => rankAmong(imbalancePct[i] as number, earlier(i)) };
 }
 
 function onchainSeries(rows: readonly TransactionsDay[], period: OnchainPeriod): Series {
@@ -219,10 +237,9 @@ function read(name: InputName, series: Series, period: number, friday: string, {
   const { title, data, per, calendar, full, least } = INPUTS[name];
   const { startDate, endDate } = windowOf(name, period, friday);
   const { last } = series;
-  const reading = (available: number, value: Metric, score: Metric): Reading => ({ startDate, endDate, history: { available, full }, sources: last ? sources : [], value, score });
   if (!last) {
     const reason = dataset ? unknown('demo_data', 'Only demo data is loaded, and it never mixes with real data.') : unknown('no_data', `No ${data} loaded.`);
-    return reading(0, reason, reason);
+    return { startDate, endDate, history: { available: 0, full }, isProvisional: false, sources: [], value: reason, adjustment: null, score: reason };
   }
   /** Sessions or days up to the end of the period that haven't arrived. */
   const late = Math.max(0, calendar(last, endDate).length - 1);
@@ -230,8 +247,9 @@ function read(name: InputName, series: Series, period: number, friday: string, {
   const available = series.available(end);
   const tooShort = unknown('insufficient_history', `${title} history available for ${available} of ${full} ${per}, and ${least < full ? `at least ${least}` : 'all'} are needed.`);
   const value = late ? unknown('not_arrived', `Still waiting for the ${data} of ${endDate}.`) : (series.value(end) ?? tooShort);
-  if (!late && available < least) return reading(available, value, tooShort);
-  return reading(available, value, typeof value === 'number' ? series.score(end) : value);
+  const score = !late && available < least ? tooShort : typeof value === 'number' ? series.score(end) : value;
+  const isProvisional = typeof score === 'number' && (available < full || !!series.isProvisional?.(end));
+  return { startDate, endDate, history: { available, full }, isProvisional, sources, value, adjustment: series.adjustment?.(end) ?? null, score };
 }
 
 /**

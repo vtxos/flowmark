@@ -58,3 +58,19 @@ export function wander(count: number, start = 100_000): number[] {
   let btc = start;
   return pseudoRandom(count).map((n) => (btc = Math.round(btc * (1 + n / 1e6) * 1e8) / 1e8));
 }
+
+/** The known ones among the 252 values before position `i`. */
+export const yearBefore = (values: number[], i: number) => values.slice(Math.max(0, i - 252), i).filter((value) => !Number.isNaN(value));
+/** Every step from closing balances to adjusted rates, worked out the long way. NaN stands for a value that is missing. */
+export function stepsOf(closes: number[], period: number) {
+  const rates = closes.map((close, i) => (100 * (close - closes[i - period])) / closes[i - period]);
+  const momentum = rates.map((rate, i) => rate - rates[i - period]);
+  const volatility = momentum.map((_, i) => {
+    const earlier = yearBefore(momentum, i);
+    const mean = earlier.reduce((sum, value) => sum + value, 0) / earlier.length;
+    return earlier.length < 30 ? NaN : Math.sqrt(earlier.reduce((sum, value) => sum + (value - mean) ** 2, 0) / earlier.length);
+  });
+  // The same as the rate times its multiplier, written another way.
+  const adjusted = rates.map((rate, i) => rate + 0.5 * Math.abs(rate) * Math.tanh(momentum[i] / volatility[i]));
+  return { rates, momentum, volatility, adjusted };
+}

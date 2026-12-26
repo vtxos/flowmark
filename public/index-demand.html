@@ -75,6 +75,10 @@
           <p class="dates"></p>
           <p class="value"></p>
           <p class="why"></p>
+          <details id="adjustment" hidden>
+            <summary>How momentum changed it</summary>
+            <dl class="stats" id="steps"></dl>
+          </details>
         </section>
         <section id="futures" aria-labelledby="futures-title" aria-busy="true">
           <h2 id="futures-title"><a href="/futures">Futures</a></h2>
@@ -106,10 +110,10 @@
     <section class="card prose" aria-labelledby="about-title">
       <h2 id="about-title">How it works</h2>
       <p>The index is the average of three scores, each with a weight of ⅓. A score ranks a reading among those before it: 0 is below all of them, 100 is above all of them, and 50 is the midpoint.</p>
-      <p>While part of their history is missing, the ETF and futures scores rank a reading among the values there are, and the index is provisional. Each of the two needs at least 80% of its history, and the on-chain score needs all of it. Missing days are never filled in.</p>
+      <p>While part of their history is missing, the ETF and futures scores rank a reading among the values there are, and the index is provisional. Each of the two needs at least 80% of its history, and the on-chain score needs all of it. An ETF score also stays provisional while the readings it is compared with had a shorter history of their own. Missing days are never filled in.</p>
       <p>An index of 70 is a blend of three scores. It doesn’t mean that demand grew by 70% or that the whole market is at its 70th percentile, and it doesn’t forecast Bitcoin’s price.</p>
       <ul>
-        <li><strong>Spot ETFs.</strong> The change in what U.S. spot Bitcoin ETFs hold, in percent of what they held when the period began. It is ranked against the 252 rates before it. <span id="etf-source"></span></li>
+        <li><strong>Spot ETFs.</strong> The change in what U.S. spot Bitcoin ETFs hold, in percent of what they held when the period began. Momentum strengthens or softens it by up to half, and the result is ranked against those of the 252 sessions before it. Momentum counts nowhere else in the index. <span id="etf-source"></span></li>
         <li><strong>Futures.</strong> By how much takers bought more than they sold, or sold more than they bought, in percent of both together. It is ranked against the 365 values before it. <span id="futures-source"></span></li>
         <li><strong>On-chain.</strong> The Transactional Demand Index, which already compares its four measures with the past year. It counts as it is. <span id="onchain-source"></span></li>
       </ul>

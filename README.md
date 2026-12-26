@@ -4,7 +4,7 @@ Four dashboards about Bitcoin:
 
 | Page | What it answers |
 |---|---|
-| Spot ETFs, `/` | How quickly are U.S. spot Bitcoin ETFs adding or shedding BTC, relative to how much they hold? |
+| Spot ETFs, `/` | How quickly are U.S. spot Bitcoin ETFs adding or shedding BTC, relative to how much they hold and adjusted by momentum? |
 | Futures, `/futures` | Do traders of Bitcoin perpetual futures buy or sell more aggressively, is their open exposure growing, and which side pays to keep its position? |
 | On-chain, `/transactions` | How much pressure is there on Bitcoin's own settlement network, compared with the past year? |
 | Index, `/index-demand` | How strong is demand across these three, compared with recent history? |
@@ -170,7 +170,7 @@ npm run build               # typecheck, then bundle to dist/ without deploying
 
 Two tests use the private CSV: one checks its dates against the calendar, the other adds up its dollar flows. Both are skipped when the file is absent.
 
-To see the acceptance example on the page, run `npm run seed:holdings -- fixtures/acceptance-example.csv`. The gauge reads −10.56%. Run `npm run seed:holdings` to return to the demo.
+To see the acceptance example on the page, run `npm run seed:holdings -- fixtures/acceptance-example.csv`. The change in holdings reads −10.56%. The gauge itself stays empty, because an adjusted reading takes 41 closes and the example has 11. Run `npm run seed:holdings` to return to the demo.
 
 Both are refused once real holdings are loaded. To go back, delete the real balances first. You can restore them from the copies in `data/`.
 
@@ -185,15 +185,27 @@ npx wrangler d1 execute DB --local --command "DELETE FROM fund_holdings"
 | Metric | Formula | Closes needed at 5D |
 |---|---|---|
 | Estimated net flow | `H[t] − H[t−p]` | 6 |
-| Demand rate `D[t]` | `100 × (H[t] − H[t−p]) / H[t−p]` | 6 |
-| Momentum | `D[t] − D[t−p]`, in percentage points | 11 |
-| Percentile | Rank of `D[t]` among the 252 rates just before it, with ties counting half | 208, or 258 for all 252 rates |
+| Demand rate `D[t]`, on the page the change in holdings | `100 × (H[t] − H[t−p]) / H[t−p]` | 6 |
+| Momentum `M[t]` | `D[t] − D[t−p]`, in percentage points | 11 |
+| Volatility `σ[t]` | Population standard deviation of the momentum values of the 252 sessions before `t` | 41, or 263 for all 252 |
+| Multiplier `W[t]` | `1 + 0.5 × tanh(sign(D[t]) × M[t] / σ[t])` | 41 |
+| Adjusted reading `A[t]`, which the gauge shows | `D[t] × W[t]` | 41 |
+| Percentile | Rank of `A[t]` among the adjusted readings of the 252 sessions before `t`, with ties counting half | 243, or 515 for 252 that each had all 252 |
+| Percentile without momentum | Rank of `D[t]` among the rates of the 252 sessions before `t` | 208, or 258 for all 252 |
 | Fund contribution | `100 × fund's BTC change / H[t−p]`, in percentage points | 6 |
 | Fund's own change | `100 × fund's BTC change / fund's BTC at t−p` | 6 |
 
 The gauge uses the latest session in which every expected fund reported. A comparison needs the same funds at both ends, so a launch or closure leaves the rate blank until both closes cover the same funds.
 
-The percentile needs at least 80% of the 252 earlier rates, which is 202. While some are missing, it is provisional: the rate is ranked among the others, and the page says how many there are. Each missing report leaves out two rates, until the balance is filled in. Only rates of the same funds count, so a launch or closure leaves the percentile blank for about ten months.
+**Momentum strengthens or softens the rate.** When it points the same way as the rate, the gauge shows more than the rate, and when it points the other way, less. How much it counts depends on its size next to its volatility, which is how widely it has varied. The multiplier stays between 0.5 and 1.5, so a withdrawal never reads as accumulation. The change in BTC, the contributions of the funds and descriptions such as "Easing proportional withdrawals" follow the holdings alone.
+
+- Each session only uses what was known at its close. `σ[t]` leaves out `M[t]`, and every earlier `A` keeps the `σ` of its own day.
+- If past momentum never varied, `σ[t]` is 0. The multiplier is then 1, and the page says why.
+- The factor of 0.5 and the minimum of 30 momentum values are modelling assumptions. They are in `METHOD` in [src/demand.ts](src/demand.ts), and every answer includes them. Raise the `version` there with each change.
+
+**Figures can be provisional.** The volatility needs at least 30 of the 252 momentum values before it, and the percentile at least 80% of the 252 adjusted readings before it, which is 202. While some are missing, the page marks the figures and shows how many there are. The percentile also stays provisional while a reading that it is ranked among had fewer than 252 momentum values itself. Older values never fill a gap.
+
+Each missing report leaves out three adjusted readings, until the balance is filled in. Only readings of the same funds count. At 5D, a launch or closure therefore leaves the gauge blank for 40 sessions, and the percentile for almost a year.
 
 A change in holdings is only an estimate of flow, because fees and operational transfers move balances too. The gauge describes what the ETFs hold. It can't show why investors buy or sell, or measure total demand for bitcoin.
 
@@ -264,23 +276,24 @@ The Bitcoin Demand Index runs from 0 to 100. For each week it averages three sco
 
 | Score | What it takes from its page | Period | How it gets a score | History needed |
 |---|---|---|---|---|
-| ETFs `A` | Demand rate | 1, **5** or 20 sessions | Ranked among the 252 rates before it | At least 202 of these rates. That takes 208 closes at 5D, and all of them take 258 |
+| ETFs `E` | Adjusted reading | 1, **5** or 20 sessions | Ranked among those of the 252 sessions before it | At least 202 of these readings. That takes 243 closes at 5D, and 515 until the score is no longer provisional |
 | Futures `F` | Taker imbalance | 1, **5** or 20 days | Ranked among the 365 values before it | At least 292 of these values. That takes 297 days at 5D, and all of them take 370 |
 | On-chain `T` | Transactional Demand Index | 1, **7** or 30 days | Counts as it is | Everything that index needs, which is 372 days in a row at 7D |
 
 | Result | Formula |
 |---|---|
 | Rank | `100 × (values that are lower + half of those that are equal) / number of values` |
-| Index | `(A + F + T) / 3` |
+| Index | `(E + F + T) / 3` |
 | Weekly change | The index minus the index of the Friday seven days earlier, at the same three periods |
 
 - A week ends when its Friday is over in UTC. For ETFs, it ends with the last U.S. session up to that Friday, so on Thursday if Friday is a market holiday.
 - The page shows the newest week that has all three scores, and says so if that isn't the last one. A week that ended more than four weeks before the last one isn't shown any more.
-- **The index can be provisional.** The ETF and futures scores need at least 80% of the values they are ranked among. While some are missing, a reading is ranked among the others, and the page marks the index as provisional and says how many there are. The mark goes away by itself when the history is complete.
+- **The index can be provisional.** The ETF and futures scores need at least 80% of the values they are ranked among. While some are missing, a reading is ranked among the others, and the page marks the index as provisional and says how many there are. The ETF score also stays provisional while a reading that it is ranked among had a shorter history itself. The mark goes away by itself when the history is complete.
+- Momentum counts once, in the adjusted reading of the ETFs. A different reading can still have the same score, if no earlier one lies between the two.
 - A missing day is never filled in or counted as zero. It leaves out the values that need it, until it is loaded or too old to matter, which takes about a year. In the on-chain history, one gap leaves the score blank for that long.
-- Only ETF rates of the same funds count, so a launch or closure leaves the ETF score blank for about ten months.
+- Only ETF readings of the same funds count, so a launch or closure leaves the ETF score blank for almost a year.
 - Without one of the three scores there is no index. None is left out or given another weight.
-- CryptoQuant's free plan only offers about the last month. A new database therefore needs about nine months of daily fetches before it has an index, and about two more before that index is no longer provisional.
+- CryptoQuant's free plan only offers about the last month. A new database therefore needs almost a year of daily fetches before it has an index at 5D, and about two years before that index is no longer provisional.
 - The index is very low below 20, low from 20, typical from 40, high from 60 and very high from 80. The label goes by the displayed number, which has one decimal at most. Only displayed numbers are rounded.
 - If a source corrects an older day, the weeks that use it can change.
 
@@ -302,12 +315,13 @@ The code is in [src/demand-index.ts](src/demand-index.ts). Raise `VERSION` there
 | Field | Meaning |
 |---|---|
 | `period` | Sessions each rate covers |
+| `method` | The `version` of the method, its `momentumWeight`, the `lookback` in sessions, and how many earlier values it takes, as `leastForVolatility` and `leastForPercentile` |
 | `isSynthetic` | `true` while synthetic holdings are loaded |
 | `usdSources` | `name` and `url` of each source of dollar flows. Empty when none are loaded, and the page then hides its dollar figures |
 | `current` | The latest complete session, or `null` if there is none |
 | `observations` | Up to 252 recent sessions, oldest first. The last can be incomplete |
 
-Each observation has these fields, unrounded:
+Each observation has these fields. Only `percentile` is rounded:
 
 | Field | Meaning |
 |---|---|
@@ -316,12 +330,15 @@ Each observation has these fields, unrounded:
 | `totalHoldingsBtc` | `H[t]` |
 | `estimatedDailyChangeBtc`, `estimatedNetFlowBtc` | Change in holdings over one session and over the period |
 | `demandRatePct`, `previousDemandRatePct` | `D[t]` and `D[t−p]` |
-| `momentumPp`, `percentile` | As above |
-| `earlierRates` | How many earlier rates the percentile is ranked among. With fewer than 252, it is provisional |
+| `momentumPp`, `volatilityPp`, `multiplier`, `adjustedRatePct` | `M[t]`, `σ[t]`, `W[t]` and `A[t]` |
+| `adjustedPercentile`, `percentile` | The rank of `A[t]`, and that of `D[t]` in whole numbers |
+| `earlierMomentum`, `earlierAdjusted`, `earlierRates` | How many earlier values `volatilityPp`, `adjustedPercentile` and `percentile` are based on. `percentile` is provisional with fewer than 252 |
+| `provisional` | Which of `adjustedRatePct` and `adjustedPercentile` are provisional |
+| `fallback` | Why the multiplier is 1 whatever the momentum is, as `code` and `detail`. Otherwise `null` |
 | `dailyFlowUsd`, `periodFlowUsd` | Reported dollar flows, for context |
 | `unavailable` | For each field above that is `null`, a `code` and a readable `detail` |
 
-The codes are `insufficient_history`, `missing_report`, `coverage_changed`, `zero_opening_balance` and `missing_usd_flow`.
+The codes are `insufficient_history`, `missing_report`, `coverage_changed`, `zero_opening_balance`, `not_finite` and `missing_usd_flow`. `fallback` has the code `no_variation`.
 
 `current` adds:
 
@@ -470,10 +487,12 @@ Each input has these fields, unrounded:
 |---|---|
 | `name`, `weight`, `unit` | Which input it is, its weight, and what its `value` is measured in |
 | `startDate`, `endDate` | First and last session or day of its period |
-| `value`, `interpretation` | The reading with its sign, and what it means in words |
+| `value`, `interpretation` | The reading with its sign, and what it means in words. For ETFs, this is the demand rate |
+| `adjustment` | For ETFs, how momentum turns `value` into the reading that is ranked: `previousDemandRatePct`, `momentumPp`, `volatilityPp`, `multiplier`, `adjustedRatePct`, `earlierMomentum`, `fallback` and `unavailable`, as at the ETF endpoint. `null` for the other two |
 | `score`, `previousScore` | Its score, and the one of the week before |
 | `pointsChange` | Its part of `change`. The three add up to it |
-| `history` | How many earlier values the score is ranked among, as `available`, and how many a `full` history has. With fewer, the score is provisional |
+| `history` | How many earlier values the score is ranked among, as `available`, and how many a `full` history has |
+| `isProvisional` | Whether the score lacks a part of its history, or is ranked among values that do |
 | `sources` | Where the data came from |
 | `unavailable` | As above |
 
@@ -484,7 +503,7 @@ The invented example, shortened where it says `…`:
 ```jsonc
 {
   "dataMode": "demo",
-  "methodologyVersion": 2,
+  "methodologyVersion": 3,
   "periods": { "etf": 5, "futures": 5, "onchain": 7 },
   "weekEnding": "2026-12-25",
   "score": 70,
@@ -497,8 +516,12 @@ The invented example, shortened where it says `…`:
     {
       "name": "etf", "weight": 0.3333333333333333, "unit": "percent of opening BTC holdings",
       "startDate": "2026-12-18", "endDate": "2026-12-24", "interpretation": "Net accumulation",
-      "history": { "available": 252, "full": 252 }, "sources": ["Invented example"],
-      "value": 0.42, "score": 72, "previousScore": 54, "pointsChange": 6, "unavailable": {}
+      "history": { "available": 252, "full": 252 }, "isProvisional": false, "sources": ["Invented example"],
+      "adjustment": {
+        "previousDemandRatePct": 0.5, "momentumPp": 1.5, "volatilityPp": 1, "multiplier": 1.4525741268224333,
+        "adjustedRatePct": 2.9051482536448665, "earlierMomentum": 252, "fallback": null, "unavailable": {}
+      },
+      "value": 2, "score": 72, "previousScore": 54, "pointsChange": 6, "unavailable": {}
     } // … futures and onchain
   ],
   "newestWeek": null

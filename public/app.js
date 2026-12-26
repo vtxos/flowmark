@@ -19,6 +19,10 @@ const usd = formatter({ style: 'currency', currency: 'USD', maximumFractionDigit
 /** @param {number} n */
 const points = (n) => `${signedDecimal(n)} pp`;
 /** @param {number} n */
+const spread = (n) => `${decimal(n)} pp`;
+/** @param {number} n */
+const times = (n) => `×${decimal(n)}`;
+/** @param {number} n */
 const btcChange = (n) => `${signedCoins(n)} BTC`;
 
 /**
@@ -28,14 +32,13 @@ const btcChange = (n) => `${signedCoins(n)} BTC`;
  */
 const reason = (o, metric) => explain(o.unavailable[metric]);
 
-const LOOKBACK = 252; // As in src/demand.ts.
-/** Whether the percentile still lacks a part of the rates it is ranked against. @param {Observation} o */
-const isProvisional = ({ percentile, earlierRates }) => percentile !== null && earlierRates < LOOKBACK;
-/** @param {Observation} o */
-const earlier = ({ earlierRates }) => `${earlierRates} of ${LOOKBACK} earlier rates`;
 const ordinals = new Intl.PluralRules('en-US', { type: 'ordinal' });
 /** @param {number} n */
-const nth = (n) => `${n}${{ one: 'st', two: 'nd', few: 'rd' }[/** @type {string} */ (ordinals.select(n))] ?? 'th'}`;
+const nth = (n) => `${Math.round(n)}${{ one: 'st', two: 'nd', few: 'rd' }[/** @type {string} */ (ordinals.select(Math.round(n)))] ?? 'th'}`;
+
+/** How much history a figure has, if it has less than it should. @param {Observation} o @param {Observation['provisional'][number]} metric */
+const note = (o, metric) =>
+  o.provisional.includes(metric) ? `Provisional, ${metric === 'adjustedRatePct' ? `volatility from ${o.earlierMomentum}` : `among ${o.earlierAdjusted}`} of ${data.method.lookback} earlier sessions` : '';
 
 /** @param {Observation} o */
 const coverage = ({ coverage: { reported, missing, added, closed } }) =>
@@ -47,19 +50,20 @@ const coverage = ({ coverage: { reported, missing, added, closed } }) =>
 /** @type {(import('./common.js').ChartSpec<EtfDemand> & { metric: MetricName })[]} */
 const CHARTS = [
   {
-    metric: 'demandRatePct', form: 'bars', title: 'Demand rate', baseline: 0,
-    sub: ({ period }) => `${period}-session change in BTC holdings, as a percentage of opening holdings`,
+    metric: 'adjustedRatePct', form: 'bars', title: 'Momentum-adjusted demand', baseline: 0,
+    sub: ({ period }) => `${period}-session change in BTC holdings, in percent, times the multiplier from momentum`,
     format: percent, tick: (n) => `${short(n)}%`,
+    note: (o) => `${percent(o.demandRatePct)} ${times(o.multiplier)}. ${note(o, 'adjustedRatePct')}`,
   },
   {
     metric: 'momentumPp', form: 'line', title: 'Momentum', baseline: 0,
-    sub: ({ period }) => `Demand rate minus the rate ${period === 1 ? 'one session' : `${period} sessions`} earlier, in percentage points`,
+    sub: ({ period }) => `Change in holdings minus the change ${period === 1 ? 'one session' : `${period} sessions`} earlier, in percentage points`,
     format: points, tick: short,
   },
   {
-    metric: 'percentile', form: 'line', title: 'Historical percentile', baseline: 50, ticks: [0, 25, 50, 75, 100],
-    sub: () => 'Each demand rate ranked against the 252 before it, or at least 202 of them. The dashed line is the median.',
-    format: nth, tick: short, note: (o) => (isProvisional(o) ? `Provisional, among ${earlier(o)}` : ''),
+    metric: 'adjustedPercentile', form: 'line', title: 'Historical percentile', baseline: 50, ticks: [0, 25, 50, 75, 100],
+    sub: () => 'Each adjusted reading ranked against the 252 before it, or at least 202 of them. The dashed line is the median.',
+    format: nth, tick: short, note: (o) => note(o, 'adjustedPercentile'),
   },
   {
     metric: 'totalHoldingsBtc', form: 'line', title: 'Total holdings',
@@ -89,9 +93,9 @@ let data;
 
 /** @param {Current} now The latest complete session. */
 function renderGauge(now) {
-  const { period, observations } = data;
-  const { demandRatePct: rate, previousDemandRatePct: previous } = now;
-  drawDial('Demand rate', rate, observations.map((o) => o.demandRatePct));
+  const { period, observations, method: { lookback, momentumWeight } } = data;
+  const { demandRatePct: rate, previousDemandRatePct: previous, adjustedRatePct: adjusted, estimatedNetFlowBtc: flow, provisional } = now;
+  drawDial('Momentum-adjusted demand', adjusted, observations.map((o) => o.adjustedRatePct));
 
   byId('verdict').textContent = now.interpretation;
   const [latest, before] =
@@ -103,20 +107,38 @@ function renderGauge(now) {
       ? reason(now, 'demandRatePct')
       : `The funds’ BTC holdings ${moved(rate, 'rose an estimated', 'fell an estimated', 'didn’t change')} ${latest}${
           previous === null ? '' : `, after ${moved(previous)} ${before}`
-        }.`;
+        }. ${
+          adjusted === null
+            ? `The adjusted reading is unavailable. ${reason(now, 'adjustedRatePct')}`
+            : `Momentum ${adjusted === rate ? 'left the model’s reading at' : `${adjusted > rate ? 'raised' : 'lowered'} the model’s reading to`} ${percent(adjusted)}.`
+        }`;
+
+  byId('provisional').hidden = !provisional.length;
+  byId('provisional').replaceChildren(
+    html('strong', {}, 'Provisional:'),
+    now.earlierMomentum === lookback && now.earlierAdjusted === lookback
+      ? ` some of the ${lookback} earlier readings are provisional themselves.`
+      : ` the volatility comes from ${now.earlierMomentum} of ${lookback} earlier sessions${now.adjustedPercentile === null ? '' : `, and the percentile from ${now.earlierAdjusted}`}.`,
+  );
 
   /** @type {(metric: MetricName, format: (n: number) => string, note?: string) => [value: string, note: string]} */
   const stat = (metric, format, note = '') => {
     const value = now[metric];
     return value === null ? ['Unavailable', reason(now, metric)] : [format(value), note];
   };
+  const [change, whyNoChange] = stat('demandRatePct', percent);
+  const [rank, whyNoRank] = stat('adjustedPercentile', nth,
+    `${provisional.includes('adjustedPercentile') ? 'Provisional, among' : 'Among'} ${now.earlierAdjusted} of ${lookback} earlier adjusted readings.`);
   drawStats([
-    [`Estimated ${period}-session net flow`, ...stat('estimatedNetFlowBtc', btcChange)],
+    ['Change in holdings', change, [
+      whyNoChange,
+      flow === null ? '' : `An estimated ${btcChange(flow)} over ${period === 1 ? 'one session' : `${period} sessions`}.`,
+      previous === null ? '' : `The change one period earlier was ${percent(previous)}.`,
+    ].filter(Boolean).join(' ')],
+    ['Momentum', ...stat('momentumPp', points, now.volatilityPp === null ? '' : `Its volatility is ${spread(now.volatilityPp)}, from ${now.earlierMomentum} of ${lookback} earlier sessions.`)],
+    ['Multiplier', ...stat('multiplier', times, explain(now.fallback) || `Between ${1 - momentumWeight} and ${1 + momentumWeight}. Above 1 strengthens the change, and below 1 softens it.`)],
+    ['Historical percentile', rank, `${whyNoRank}${now.percentile === null ? '' : ` Without momentum, it would be the ${nth(now.percentile)} among ${now.earlierRates}.`}`],
     ['Total holdings', ...stat('totalHoldingsBtc', btc)],
-    ['Momentum', ...stat('momentumPp', points, `The rate one period earlier was ${percent(previous ?? 0)}`)],
-    ['Historical percentile', ...(isProvisional(now)
-      ? stat('percentile', (n) => `${nth(n)} · provisional`, `Among ${earlier(now)}`)
-      : stat('percentile', nth, 'Ranked against the 252 rates before it'))],
     ['Latest complete session', day(now.date), coverage(now)],
   ]);
 }
@@ -144,8 +166,8 @@ function renderFunds(now) {
   byId('concentration').hidden = !now.concentration;
   byId('funds').hidden = !isKnown;
   byId('funds-sub').textContent = isKnown
-    ? 'Percentage points each fund adds to the demand rate, with its estimated change in BTC and as a percentage of its own holdings.'
-    : `Contributions need a demand rate. ${reason(now, 'demandRatePct')}`;
+    ? 'Percentage points each fund adds to the change in holdings, with its estimated change in BTC and as a percentage of its own holdings. Momentum plays no part here.'
+    : `Contributions need a change in holdings. ${reason(now, 'demandRatePct')}`;
   if (sources.includes('CryptoQuant')) byId('funds-sub').append(' CryptoQuant doesn’t cover every U.S. fund. At least MSBT and DEFI are left out.');
   const widest = Math.max(...funds.map((f) => Math.abs(f.contributionPp ?? 0))) || 1;
   const row = (/** @type {string} */ name, /** @type {number} */ contribution, /** @type {string} */ change, /** @type {Node[]} */ ...bar) =>
@@ -165,16 +187,22 @@ function renderFunds(now) {
 
 /** Draws the chosen range in the charts and the table. */
 function renderRange() {
-  const { period } = data;
+  const { period, method: { lookback } } = data;
   const observations = data.observations.slice(-selected('range'));
   for (const chart of charts) chart.update(data, observations);
+  /** @type {(isMarked: boolean) => string} */
+  const mark = (isMarked) => (isMarked ? ', provisional' : '');
 
   /** @type {[heading: string, cell: (o: Observation) => string][]} */
   const columns = [
     ['Session', (o) => day(o.date)],
-    ['Demand rate', cell('demandRatePct', percent)],
+    ['Adjusted reading', (o) => `${cell('adjustedRatePct', percent)(o)}${mark(o.provisional.includes('adjustedRatePct'))}`],
+    ['Change in holdings', cell('demandRatePct', percent)],
     ['Momentum', cell('momentumPp', points)],
-    ['Percentile', (o) => `${cell('percentile', String)(o)}${isProvisional(o) ? ', provisional' : ''}`],
+    ['Volatility', cell('volatilityPp', spread)],
+    ['Multiplier', cell('multiplier', times)],
+    ['Percentile', (o) => `${cell('adjustedPercentile', (n) => String(Math.round(n)))(o)}${mark(o.provisional.includes('adjustedPercentile'))}`],
+    ['Percentile of the change', (o) => `${cell('percentile', String)(o)}${mark(o.percentile !== null && o.earlierRates < lookback)}`],
     ['Total holdings', cell('totalHoldingsBtc', btc)],
     ['Estimated daily change', cell('estimatedDailyChangeBtc', btcChange)],
     [`Estimated ${period}-session net flow`, cell('estimatedNetFlowBtc', btcChange)],

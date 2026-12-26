@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { seedHoldings } from '../scripts/seed-holdings.ts';
 import { parseCsv, seed } from '../scripts/seed.ts';
-import { analyse, PERIODS } from '../src/demand.ts';
+import { analyse, METHOD, PERIODS } from '../src/demand.ts';
 import { call, countRows, env, getDemand } from './database.ts';
 import { pseudoRandom, recordsFrom, rowsFrom, sessionRows, SESSIONS, toCsv, toHoldingsCsv, wander } from './fixtures.ts';
 
@@ -54,7 +54,8 @@ test('seeding dollar flows twice keeps 530 rows of whole-dollar integers', async
 test('the endpoint returns the acceptance example from D1', async () => {
   await seedHoldings(env.DB, readFileSync('fixtures/acceptance-example.csv', 'utf8'));
   const { current, observations, ...rest } = await getDemand();
-  assert.deepEqual(rest, { period: 5, isSynthetic: true, usdSources: [] });
+  const method = { version: 2, momentumWeight: 0.5, lookback: 252, leastForVolatility: 30, leastForPercentile: 202 };
+  assert.deepEqual(rest, { period: 5, method, isSynthetic: true, usdSources: [] });
   assert.equal(observations.length, 11);
   assert.ok(current);
   assert.deepEqual([current.date, current.sources], ['2026-12-23', ['Synthetic acceptance example']]);
@@ -66,6 +67,9 @@ test('the endpoint returns the acceptance example from D1', async () => {
   );
   assert.equal(current.interpretation, 'Accelerating proportional withdrawals');
   assert.deepEqual([current.percentile, current.unavailable.percentile?.code], [null, 'insufficient_history']);
+  assert.deepEqual([current.adjustedRatePct, current.earlierMomentum, current.unavailable.adjustedRatePct], [
+    null, 0, { code: 'insufficient_history', detail: 'Needs at least 30 of the 252 earlier momentum values, and only 0 are available.' },
+  ]);
   assert.deepEqual([current.dailyFlowUsd, current.unavailable.dailyFlowUsd?.code], [null, 'missing_usd_flow']);
 });
 
@@ -80,6 +84,7 @@ test('the endpoint returns the latest 252 sessions, calculated from full history
     const body = await getDemand(`?period=${period}`);
     assert.deepEqual(body, {
       period,
+      method: METHOD,
       isSynthetic: false,
       usdSources: [{ name: 'Farside Investors', url: 'https://farside.co.uk/bitcoin-etf-flow-all-data/' }],
       current,
@@ -148,7 +153,7 @@ test('an unsupported period is rejected', async () => {
 });
 
 test('without holdings the endpoint returns nothing to show, even when dollar flows are loaded', async () => {
-  const nothing = { period: 5, isSynthetic: false, usdSources: [], current: null, observations: [] };
+  const nothing = { period: 5, method: METHOD, isSynthetic: false, usdSources: [], current: null, observations: [] };
   assert.deepEqual(await getDemand(), nothing);
   await seed(env.DB, toCsv(rowsFrom([1, 2, 3, 4, 5, 6])));
   assert.deepEqual(await getDemand(), nothing);

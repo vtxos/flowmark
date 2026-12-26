@@ -1,11 +1,24 @@
 import { tradingSessions } from './calendar.ts';
-import { leastOf, rankAmong, type Reason } from './series.ts';
+import { deviationOf, fill, leastOf, rankAmong, type Reason } from './series.ts';
 
-/** Earlier rates each percentile is ranked against, as far as they exist. */
+/** How many sessions each volatility and percentile looks back. */
 export const LOOKBACK = 252;
 /** Trading sessions a demand rate can span. */
 export const PERIODS = [1, 5, 20] as const;
 export type Period = (typeof PERIODS)[number];
+
+/**
+ * How momentum adjusts a demand rate. The weight and the least numbers of earlier values are modelling assumptions, so
+ * every answer includes them. Raise the version with each change. Version 1 showed the plain rate.
+ */
+export const METHOD = {
+  version: 2,
+  /** How far the multiplier can get from 1. */
+  momentumWeight: 0.5,
+  lookback: LOOKBACK,
+  leastForVolatility: 30,
+  leastForPercentile: leastOf(LOOKBACK),
+};
 
 const SATS_PER_BTC = 100_000_000;
 
@@ -33,16 +46,22 @@ export interface SessionRow {
   sources: string;
 }
 
-export type MetricName =
-  | 'totalHoldingsBtc'
-  | 'estimatedDailyChangeBtc'
-  | 'estimatedNetFlowBtc'
-  | 'demandRatePct'
-  | 'previousDemandRatePct'
-  | 'momentumPp'
-  | 'percentile'
-  | 'dailyFlowUsd'
-  | 'periodFlowUsd';
+const METRICS = [
+  'totalHoldingsBtc',
+  'estimatedDailyChangeBtc',
+  'estimatedNetFlowBtc',
+  'demandRatePct',
+  'previousDemandRatePct',
+  'momentumPp',
+  'volatilityPp',
+  'multiplier',
+  'adjustedRatePct',
+  'adjustedPercentile',
+  'percentile',
+  'dailyFlowUsd',
+  'periodFlowUsd',
+] as const;
+export type MetricName = (typeof METRICS)[number];
 
 export interface Coverage {
   /** Complete when every expected fund reported a closing balance. */
@@ -59,6 +78,14 @@ export type Observation = Record<MetricName, number | null> & {
   coverage: Coverage;
   /** How many earlier rates the percentile is ranked against. With fewer than `LOOKBACK`, it is provisional. */
   earlierRates: number;
+  /** How many earlier momentum values the volatility comes from, `LOOKBACK` at most. */
+  earlierMomentum: number;
+  /** How many earlier adjusted readings the adjusted percentile is ranked against, `LOOKBACK` at most. */
+  earlierAdjusted: number;
+  /** Which of these two lack a part of their history, or build on values that do. */
+  provisional: ('adjustedRatePct' | 'adjustedPercentile')[];
+  /** Why the multiplier is 1 whatever the momentum is. Usually null. */
+  fallback: Reason | null;
   /** Why each null metric has no value. */
   unavailable: Partial<Record<MetricName, Reason>>;
 };
@@ -93,6 +120,7 @@ export type Current = Observation & {
 /** Response body of GET /api/v1/etf-demand. */
 export interface EtfDemand {
   period: Period;
+  method: typeof METHOD;
   isSynthetic: boolean;
   usdSources: { name: string; url: string }[];
   /** The latest complete session, which can be earlier than the last observation. */
@@ -104,10 +132,15 @@ export interface EtfDemand {
 export const isSynthetic = (source: string) => /^synthetic/i.test(source);
 
 type Metric = { value: number } | { value: null; reason: Reason };
-const known = (value: number): Metric => ({ value });
+const known = (value: number): Metric => (Number.isFinite(value) ? { value } : unknown('not_finite', 'The calculation gives no finite number.'));
 const unknown = (code: Reason['code'], detail: string): Metric => ({ value: null, reason: { code, detail } });
 const tooShort = (needed: number, index: number) =>
   unknown('insufficient_history', `Needs ${needed} closes, and only ${index + 1} ${index ? 'are' : 'is'} available up to this session.`);
+const tooFew = (needed: number, count: number, what: string) =>
+  unknown('insufficient_history', `Needs at least ${needed} of the ${LOOKBACK} earlier ${what}, and only ${count} ${count === 1 ? 'is' : 'are'} available.`);
+const NO_VARIATION: Reason = { code: 'no_variation', detail: 'Past momentum had no variation, so the multiplier stays at 1.' };
+/** A metric as the shared calculations write it. */
+export const plain = (metric: Metric): number | Reason => (metric.value === null ? metric.reason : metric.value);
 const inBtc = (sats: Metric): Metric => (sats.value === null ? sats : known(sats.value / SATS_PER_BTC));
 
 /** One trading session's close. The first four are those of its `SessionRow`. */
@@ -131,7 +164,9 @@ function closesFrom(rows: readonly SessionRow[]): Close[] {
   return tradingSessions(rows[0].date, rows[rows.length - 1].date).map((date, i) => {
     const { sats, funds, balances, others, sources } = byDate.get(date) ?? NO_RECORDS;
     let reported = expected;
-    let [missing, added, closed]: string[][] = [[], [], []];
+    let missing: string[] = [];
+    let added: string[] = [];
+    let closed: string[] = [];
     // Nearly every session has exactly the expected funds, so only the rest take any work.
     if (funds !== usual || others !== '{}') {
       reported = JSON.parse(funds);
@@ -198,36 +233,97 @@ const ratesFrom = (closes: readonly Close[], changes: readonly Metric[], period:
   });
 
 /**
- * Finds what the rate at position `i` is ranked against: the known ones among the `LOOKBACK` before it, as far back as the
+ * Finds what the value at position `i` is compared with: the known ones among the `LOOKBACK` before it, as far back as the
  * covered funds stay the same. The position can also be that of a session that hasn't arrived yet.
  */
-function earlierRates(closes: readonly Close[], rates: readonly Metric[]): (i: number) => number[] {
+function earlierValues(closes: readonly Close[], values: readonly { value: number | null }[]) {
   const found: number[] = [];
   /** How many of them come before each session, and how many of those before the last change of funds. */
   const [before, outdated]: number[][] = [[], []];
   let funds: string | undefined;
   let changed = 0;
   closes.forEach((close, i) => {
-    if (close.total.value !== null && close.funds !== funds) [funds, changed] = [close.funds, found.length];
-    [before[i], outdated[i]] = [found.length, changed];
-    const { value } = rates[i];
+    if (close.total.value !== null && close.funds !== funds) {
+      funds = close.funds;
+      changed = found.length;
+    }
+    before.push(found.length);
+    outdated.push(changed);
+    const { value } = values[i];
     if (value !== null) found.push(value);
   });
   before.push(found.length);
   outdated.push(changed);
   const at = (i: number) => Math.max(0, Math.min(i, closes.length));
-  return (i) => found.slice(Math.max(outdated[at(i)], before[at(i - LOOKBACK)]), before[at(i)]);
+  const from = (i: number) => Math.max(outdated[at(i)], before[at(i - LOOKBACK)]);
+  const to = (i: number) => before[at(i)];
+  return { found, from, to, count: (i: number) => to(i) - from(i) };
 }
 
-/** Only the demand rates, and what each is ranked against, for the Bitcoin Demand Index. */
-export function demandRates(rows: readonly SessionRow[], period: Period) {
+/** The rank of the value at position `i` among the earlier ones, if there are enough of them. */
+function rankOf(metric: Metric, earlier: ReturnType<typeof earlierValues>, i: number, what: string): Metric {
+  if (metric.value === null) return metric;
+  const least = METHOD.leastForPercentile;
+  const count = earlier.count(i);
+  return count < least ? tooFew(least, count, what) : known(rankAmong(metric.value, earlier.found, earlier.from(i), earlier.to(i)));
+}
+
+/**
+ * What a demand rate is multiplied by. Momentum in the same direction strengthens it, and momentum against it softens it.
+ * It counts by how large it is next to its usual changes, and levels off, so that no extreme session takes over.
+ */
+export const multiplierOf = (rate: number, momentum: number, volatility: number): number =>
+  volatility === 0 ? 1 : 1 + METHOD.momentumWeight * Math.tanh((Math.sign(rate) * momentum) / volatility);
+
+/**
+ * The demand rate at every close and what momentum makes of it, which the gauge shows and the Bitcoin Demand Index ranks.
+ * What it tells about a session depends only on that close and earlier ones.
+ */
+export function demandReadings(rows: readonly SessionRow[], period: Period) {
   const closes = closesFrom(rows);
-  const rates = ratesFrom(closes, changesOver(closes, period), period);
-  return {
-    dates: closes.map(({ date }) => date),
-    rates: rates.map((rate) => (rate.value === null ? rate.reason : rate.value)),
-    earlier: earlierRates(closes, rates),
+  const netFlows = changesOver(closes, period);
+  const rates = ratesFrom(closes, netFlows, period);
+  const previousRates = rates.map((_, i) => (i < 2 * period ? tooShort(2 * period + 1, i) : rates[i - period]));
+  const momentum = rates.map((rate, i): Metric => {
+    const previous = previousRates[i];
+    if (previous.value === null) return previous;
+    return rate.value === null ? rate : known(rate.value - previous.value);
+  });
+
+  const earlierMomentum = earlierValues(closes, momentum);
+  const volatility = closes.map((_, i) => {
+    const least = METHOD.leastForVolatility;
+    const count = earlierMomentum.count(i);
+    return count < least ? tooFew(least, count, 'momentum values') : known(deviationOf(earlierMomentum.found, earlierMomentum.from(i), earlierMomentum.to(i)));
+  });
+  const multipliers = momentum.map((change, i): Metric => {
+    if (change.value === null) return change;
+    const usual = volatility[i];
+    return usual.value === null ? usual : known(multiplierOf(rates[i].value!, change.value, usual.value));
+  });
+  const adjusted = multipliers.map((multiplier, i): Metric => (multiplier.value === null ? multiplier : known(rates[i].value! * multiplier.value)));
+
+  const earlierAdjusted = earlierValues(closes, adjusted);
+  const isCalibrated = (i: number) => earlierMomentum.count(i) === LOOKBACK;
+  const earlierCalibrated = earlierValues(closes, adjusted.map((rate, i) => (isCalibrated(i) ? rate : { value: null })));
+  /** Everything about the session at a position. */
+  const session = (i: number) => {
+    const metrics = {
+      demandRatePct: rates[i],
+      previousDemandRatePct: previousRates[i],
+      momentumPp: momentum[i],
+      volatilityPp: volatility[i],
+      multiplier: multipliers[i],
+      adjustedRatePct: adjusted[i],
+      adjustedPercentile: rankOf(adjusted[i], earlierAdjusted, i, 'adjusted readings'),
+    };
+    const provisional: Observation['provisional'] = [];
+    if (metrics.adjustedRatePct.value !== null && !isCalibrated(i)) provisional.push('adjustedRatePct');
+    if (metrics.adjustedPercentile.value !== null && earlierCalibrated.count(i) < LOOKBACK) provisional.push('adjustedPercentile');
+    const fallback = metrics.multiplier.value !== null && metrics.volatilityPp.value === 0 ? NO_VARIATION : null;
+    return { metrics, earlierMomentum: earlierMomentum.count(i), earlierAdjusted: earlierAdjusted.count(i), provisional, fallback };
   };
+  return { closes, netFlows, rates, earlierAdjusted, session };
 }
 
 /** Names the direction of the current rate and how it compares with the previous period's. */
@@ -279,32 +375,18 @@ function concentrationOf(funds: readonly FundContribution[], rate: number | null
 }
 
 /**
- * Demand rate, momentum and percentile for every trading session from the first row to the last.
- * A session's values depend only on that close and earlier ones.
+ * Every metric for the last `shown` trading sessions up to the last row. A session's values depend only on that close
+ * and earlier ones, all of which count, also those that aren't shown.
  */
 export function analyse(
   rows: readonly SessionRow[],
   usdFlows: ReadonlyMap<string, number>,
   period: Period = 5,
+  shown = Infinity,
 ): Pick<EtfDemand, 'current' | 'observations'> {
-  const closes = closesFrom(rows);
+  const { closes, netFlows, rates, session } = demandReadings(rows, period);
   const dailyChanges = changesOver(closes, 1);
-  const netFlows = changesOver(closes, period);
-  const rates = ratesFrom(closes, netFlows, period);
-  const previousRates = rates.map((_, i) => (i < 2 * period ? tooShort(2 * period + 1, i) : rates[i - period]));
-  const momentum = rates.map((rate, i): Metric => {
-    const previous = previousRates[i];
-    if (previous.value === null) return previous;
-    return rate.value === null ? rate : known(rate.value - previous.value);
-  });
-  const history = earlierRates(closes, rates);
-  const earlier = rates.map((_, i) => history(i));
-  const percentiles = rates.map((rate, i): Metric => {
-    if (rate.value === null) return rate;
-    const [least, { length }] = [leastOf(LOOKBACK), earlier[i]];
-    if (length >= least) return known(Math.round(rankAmong(rate.value, earlier[i])));
-    return unknown('insufficient_history', `Needs at least ${least} of the ${LOOKBACK} earlier rates, and only ${length} ${length === 1 ? 'is' : 'are'} available.`);
-  });
+  const earlierRates = earlierValues(closes, rates);
   const usdOver = (span: number, i: number): Metric => {
     if (i < span - 1) return tooShort(span, i);
     let sum = 0;
@@ -316,36 +398,44 @@ export function analyse(
     return known(sum);
   };
 
-  const observations = closes.map(({ date, sources, coverage, total }, i): Observation => {
+  // The first visit after new data works everything out before the engine has sped this up. Naming every field, so that all
+  // sessions are built alike, saves about a fifth of that time.
+  const observe = (i: number): Observation => {
+    const { date, sources, coverage, total } = closes[i];
+    const { metrics: own, earlierMomentum, earlierAdjusted, provisional, fallback } = session(i);
+    const percentile = rankOf(rates[i], earlierRates, i, 'rates');
     const metrics: Record<MetricName, Metric> = {
       totalHoldingsBtc: inBtc(total),
       estimatedDailyChangeBtc: inBtc(dailyChanges[i]),
       estimatedNetFlowBtc: inBtc(netFlows[i]),
-      demandRatePct: rates[i],
-      previousDemandRatePct: previousRates[i],
-      momentumPp: momentum[i],
-      percentile: percentiles[i],
+      ...own,
+      percentile: percentile.value === null ? percentile : known(Math.round(percentile.value)),
       dailyFlowUsd: usdOver(1, i),
       periodFlowUsd: usdOver(period, i),
     };
-    const values = {} as Record<MetricName, number | null>;
-    const unavailable: Observation['unavailable'] = {};
-    for (const name of Object.keys(metrics) as MetricName[]) {
-      const metric = metrics[name];
-      values[name] = metric.value;
-      if (metric.value === null) unavailable[name] = metric.reason;
-    }
-    return { date, sources: (JSON.parse(sources) as string[]).sort(), coverage, ...values, earlierRates: earlier[i].length, unavailable };
-  });
+    const row = {
+      date,
+      sources: (JSON.parse(sources) as string[]).sort(),
+      coverage,
+      earlierRates: earlierRates.count(i),
+      earlierMomentum,
+      earlierAdjusted,
+      provisional,
+      fallback,
+    };
+    return fill(row, METRICS, (name) => plain(metrics[name]));
+  };
+  const observations = closes.map((_, i) => i).slice(-shown).map(observe);
 
   const t = closes.findLastIndex((close) => close.total.value !== null);
   if (t < 0) return { current: null, observations };
   const rate = rates[t].value;
   const funds = contributions(closes[t - period], closes[t], rate);
+  const latest = observe(t); // It can be older than those that are shown.
   return {
     current: {
-      ...observations[t],
-      interpretation: interpret(rate, previousRates[t].value),
+      ...latest,
+      interpretation: interpret(rate, latest.previousDemandRatePct),
       funds,
       concentration: concentrationOf(funds, rate),
     },

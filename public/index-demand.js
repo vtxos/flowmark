@@ -2,7 +2,7 @@
 /** @typedef {import('../src/demand-index.ts').Input} Input */
 /** @typedef {import('../src/demand-index.ts').InputName} InputName */
 
-import { belowBorder, byId, day, dayRange, drawScore, explain, formatter, html, inPoints, percent, selected, signed, wholeDay } from './common.js';
+import { belowBorder, byId, day, dayRange, decimal, drawScore, drawStats, explain, formatter, html, inPoints, percent, selected, signed, signedDecimal, wholeDay } from './common.js';
 
 /** @type {Record<InputName, { name: string, days: string, history: string, read: (value: number) => string, of: string }>} */
 const ROWS = {
@@ -26,10 +26,14 @@ const unseen = (/** @type {string} */ text) => html('span', { className: 'unseen
 /** @param {DemandIndex} data */
 function drawIndex({ weekEnding, score, label, previousScore, change: moved, unavailable, inputs }) {
   const sinceLastWeek = moved === null ? 'Weekly change unavailable' : `${inPoints(change(moved))} since last week`;
-  const partial = inputs.filter(({ score, history }) => score !== null && history.available < history.full);
+  const partial = inputs.filter(({ isProvisional }) => isProvisional);
   byId('provisional').hidden = !partial.length;
   if (partial.length) {
-    const histories = partial.map(({ name, history }) => `${history.available} of ${history.full} ${ROWS[name].history}`);
+    const histories = partial.map(({ name, history: { available, full }, adjustment }) => {
+      const isWhole = available === full && (adjustment?.earlierMomentum ?? full) === full;
+      const more = !adjustment ? '' : isWhole ? ' (some provisional themselves)' : ` (volatility from ${adjustment.earlierMomentum})`;
+      return `${isWhole ? '' : `${available} of `}${full} ${ROWS[name].history}${more}`;
+    });
     byId('provisional').replaceChildren(html('strong', {}, 'Provisional:'), ` compared with ${list.format(histories)}.`);
   }
   byId('week').textContent = `Week ending Friday, ${wholeDay(weekEnding)}`;
@@ -65,9 +69,32 @@ function drawRow(name, input, weekEnding = '') {
   part('.dates').textContent = input
     ? `${period} ${days}${period === 1 ? '' : 's'}, ${dayRange(input.startDate, input.endDate)}${input.endDate < weekEnding ? `. Markets were closed on ${wholeDay(weekEnding)}.` : ''}`
     : '';
-  part('.value').replaceChildren(...(input?.value == null ? [] : [html('strong', {}, read(input.value)), ` ${of} · ${input.interpretation}`]));
+  const adjusted = input?.adjustment?.adjustedRatePct;
+  part('.value').replaceChildren(...(input?.value == null ? [] : [html('strong', {}, read(adjusted ?? input.value)), ` ${adjusted == null ? of : 'momentum-adjusted'} · ${input.interpretation}`]));
   part('.why').textContent = explain(input?.unavailable.score);
+  if (name === 'etf') drawAdjustment(input);
   row.ariaBusy = 'false';
+}
+
+/** Every step from the change in ETF holdings to its score. @param {Input | undefined} input */
+function drawAdjustment(input) {
+  const adjustment = input?.adjustment;
+  byId('adjustment').hidden = !adjustment;
+  if (!adjustment) return;
+  const { earlierMomentum, fallback, unavailable } = adjustment;
+  const { available, full } = input.history;
+  const pp = (/** @type {number} */ n) => `${signedDecimal(n)} pp`;
+  /** @type {[label: string, value: number | null, format: (n: number) => string, note: string][]} */
+  const steps = [
+    ['Change in holdings', input.value, percent, explain(input.unavailable.value)],
+    ['Change one period earlier', adjustment.previousDemandRatePct, percent, explain(unavailable.previousDemandRatePct)],
+    ['Momentum, the difference', adjustment.momentumPp, pp, ''],
+    ['Its volatility', adjustment.volatilityPp, (n) => `${decimal(n)} pp`, `From ${earlierMomentum} of ${full} earlier sessions`],
+    ['Multiplier', adjustment.multiplier, (n) => `×${decimal(n)}`, explain(fallback)],
+    ['Adjusted reading', adjustment.adjustedRatePct, percent, ''],
+    ['Score', input.score, outOf100, `Ranked among ${available} of ${full} earlier sessions`],
+  ];
+  drawStats(steps.map(([label, value, format, note]) => [label, value === null ? '—' : format(value), note]), 'steps');
 }
 
 /** @param {DemandIndex} data */
