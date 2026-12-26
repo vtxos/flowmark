@@ -6,7 +6,7 @@ import { seedHoldings } from '../scripts/seed-holdings.ts';
 import { calendarDays } from '../src/calendar.ts';
 import { FUNDS } from '../src/holdings.ts';
 import { PERIODS } from '../src/demand.ts';
-import { analyseFutures, type FuturesDay, type FuturesDemand } from '../src/futures.ts';
+import { analyseFutures, METHOD, type FuturesDay, type FuturesDemand } from '../src/futures.ts';
 import { FEEDS, fetchFutures, saveFutures, summariseFutures } from '../src/futures-feed.ts';
 import worker from '../src/index.ts';
 import { RANGES } from '../src/series.ts';
@@ -147,7 +147,7 @@ test('a feed that is a day late keeps its own date, and the log says so', async 
   const { current, lastCompleteDate, feeds } = await getFutures('?period=1');
   assert.deepEqual([current?.imbalancePct.date, current?.openInterestUsd.date, lastCompleteDate], ['2026-12-15', '2026-12-14', '2026-12-14']);
   assert.deepEqual(feeds.map((f) => [f.lastDate, f.days]), [['2026-12-14', 5], ['2026-12-15', 6], ['2026-12-15', 6], ['2026-12-15', 6]]);
-  assert.equal(current?.interpretation, 'Buyers were more aggressive.');
+  assert.deepEqual([current?.interpretation, current?.adjusted.date], ['Buyers initiated more volume.', '2026-12-14']);
 });
 
 test('a feed that stopped keeps its last value and date, whatever the range', async (t) => {
@@ -164,14 +164,14 @@ test('real and synthetic values are stored apart and never shown together', asyn
   const synthetic = syntheticValues('2026-12-16');
   await saveFutures(env.DB, 'synthetic', 'Synthetic demo', synthetic);
   await saveFutures(env.DB, 'synthetic', 'Synthetic demo', synthetic);
-  assert.equal(await countRows('futures_daily'), 420 * 5);
+  assert.equal(await countRows('futures_daily'), 800 * 5);
   const demo = await getFutures('?range=1Y&period=20');
   assert.deepEqual([demo.dataset, demo.lastCompleteDate, demo.feeds[0].provider], ['synthetic', '2026-12-15', 'Synthetic demo']);
   assert.ok(demo.observations.every((o) => !Object.keys(o.unavailable).length));
 
   mockFeeds(t, daysFrom('2026-12-14', '2026-12-15'));
   await run();
-  assert.equal(await countRows('futures_daily'), 420 * 5 + 10);
+  assert.equal(await countRows('futures_daily'), 800 * 5 + 10);
   const real = await getFutures('?period=1');
   assert.deepEqual([real.dataset, real.feeds.map((f) => f.provider)], ['real', Array(4).fill('CryptoQuant')]);
   assert.deepEqual(real.observations.map((o) => [o.date, o.closeUsd]), [['2026-12-14', 50_000], ['2026-12-15', 50_000]]);
@@ -179,7 +179,7 @@ test('real and synthetic values are stored apart and never shown together', asyn
 });
 
 test('the endpoint returns the chosen range, with every day compared as if all of history had been read', async () => {
-  const values = syntheticValues('2026-12-16');
+  const values = [...syntheticValues('2024-10-07'), ...syntheticValues('2026-12-16')]; // More days than any range needs.
   await saveFutures(env.DB, 'synthetic', 'Synthetic demo', values);
   const names = { openInterestUsd: 'open_interest', closeUsd: 'close', fundingRatePct: 'funding_rates', takerBuyUsd: 'taker_buy_volume', takerSellUsd: 'taker_sell_volume' };
   const byDate = Map.groupBy(values, (v) => v.date);
@@ -188,10 +188,10 @@ test('the endpoint returns the chosen range, with every day compared as if all o
     const { current, observations, lastCompleteDate } = analyseFutures(days, period);
     for (const [range, count] of Object.entries(RANGES)) {
       const { expectedDate, feeds, ...body } = await getFutures(`?period=${period}&range=${range}`);
-      assert.deepEqual(body, { period, range, dataset: 'synthetic', lastCompleteDate, current, observations: observations.slice(-count) });
+      assert.deepEqual(body, { period, range, dataset: 'synthetic', method: METHOD, lastCompleteDate, current, observations: observations.slice(-count) });
       assert.equal(body.observations.length, count);
       assert.match(expectedDate, /^\d{4}-\d{2}-\d{2}$/);
-      assert.deepEqual(feeds.map((f) => [f.feed, f.firstDate, f.lastDate, f.days]), FEEDS.map((f) => [f.feed, '2025-10-22', '2026-12-15', 420]));
+      assert.deepEqual(feeds.map((f) => [f.feed, f.firstDate, f.lastDate, f.days]), FEEDS.map((f) => [f.feed, '2022-07-30', '2026-12-15', 1_600]));
     }
   }
   assert.deepEqual(await getFutures(), await getFutures('?period=5&range=3M'));
@@ -229,7 +229,7 @@ test('a finished answer is reused until an import, a new day or new code', async
 
 test('without data the endpoint returns nothing to show', async () => {
   const { expectedDate, feeds, ...rest } = await getFutures();
-  assert.deepEqual(rest, { period: 5, range: '3M', dataset: null, lastCompleteDate: null, current: null, observations: [] });
+  assert.deepEqual(rest, { period: 5, range: '3M', dataset: null, method: METHOD, lastCompleteDate: null, current: null, observations: [] });
   assert.ok(feeds.length === 4 && feeds.every((f) => f.days === 0));
 });
 

@@ -32,11 +32,19 @@ export const wholeCoins = { maximumFractionDigits: 0, maximumSignificantDigits: 
 
 export const decimal = formatter(twoDecimals);
 export const signedDecimal = formatter({ ...twoDecimals, ...signed });
+export const threeDigits = formatter({ minimumSignificantDigits: 3, maximumSignificantDigits: 3 });
+/** For natural logarithms of ratios, which are mostly small. */
+export const logarithm = formatter({ ...twoDecimals, minimumFractionDigits: 4, maximumFractionDigits: 4, ...signed });
 const coins = formatter(wholeCoins);
 export const short = formatter({ notation: 'compact', maximumFractionDigits: 4 });
 export const shortUsd = formatter({ style: 'currency', currency: 'USD', notation: 'compact', maximumFractionDigits: 1 });
 /** @param {number} n */
 export const percent = (n) => `${signedDecimal(n)}%`;
+/** @param {number} n */
+export const times = (n) => `×${decimal(n)}`;
+const ordinals = new Intl.PluralRules('en-US', { type: 'ordinal' });
+/** @param {number} n */
+export const nth = (n) => `${Math.round(n)}${{ one: 'st', two: 'nd', few: 'rd' }[/** @type {string} */ (ordinals.select(Math.round(n)))] ?? 'th'}`;
 /**
  * For a rate that is a percentage already. Has no plus sign, and shows more decimals only where needed.
  * @param {number} decimals
@@ -371,12 +379,14 @@ function drawBars(root, values, { slot, x, y }) {
 }
 
 /**
- * Points the dial at a percentage. Its scale is centred on zero and has room for the others too.
+ * Points the dial at a percentage or another signed value. Its scale is centred on zero and has room for the others too.
  * @param {string} name What the dial shows, for screen readers.
  * @param {number | null} value
  * @param {(number | null)[]} others
+ * @param {(n: number) => string} format
+ * @param {string} unit Follows the numbers at both ends of the scale.
  */
-export function drawDial(name, value, others) {
+export function drawDial(name, value, others, format = percent, unit = '%') {
   const scale = roundUp(Math.max(0.01, ...[value, ...others].map((n) => Math.abs(n ?? 0))));
   const share = (100 * Math.abs(value ?? 0)) / scale;
   byId('gauge-out').setAttribute('stroke-dasharray', `${(value ?? 0) < 0 ? share : 0} 100`);
@@ -390,13 +400,11 @@ export function drawDial(name, value, others) {
   marks('gauge-minor', roundUp(scale / 25), 0.9); // Gaps that cut the band into blocks of one small step.
   byId('gauge-pointer').toggleAttribute('hidden', value === null);
   byId('gauge-pointer').setAttribute('transform', `rotate(${(90 * (value ?? 0)) / scale} 160 164)`);
-  byId('gauge-low').textContent = `−${short(scale)}%`;
-  byId('gauge-high').textContent = `+${short(scale)}%`;
-  byId('gauge-value').textContent = value === null ? '—' : percent(value);
-  byId('gauge').setAttribute(
-    'aria-label',
-    value === null ? `No ${name.toLowerCase()}` : `${name} ${percent(value)}, on a scale from −${short(scale)}% to +${short(scale)}%`,
-  );
+  const [low, high] = ['−', '+'].map((sign) => `${sign}${short(scale)}${unit}`);
+  byId('gauge-low').textContent = low;
+  byId('gauge-high').textContent = high;
+  byId('gauge-value').textContent = value === null ? '—' : format(value);
+  byId('gauge').setAttribute('aria-label', value === null ? `No ${name.toLowerCase()}` : `${name} ${format(value)}, on a scale from ${low} to ${high}`);
 }
 
 /**
@@ -478,19 +486,21 @@ export function drawTable(columns, points) {
  * @param {(data: any) => void} render
  */
 export function start(address, render) {
+  /** Counts the requests, so that only the answer to the newest one is ever shown. */
+  let newest = 0;
   async function load() {
-    const period = selected('period');
+    const request = ++newest;
     // Keep the current view, dimmed, while another period loads.
     if (byId('dashboard').hidden) show('loading');
     byId('dashboard').ariaBusy = 'true';
     try {
-      const response = await fetch(address(period));
+      const response = await fetch(address(selected('period')));
       if (!response.ok) throw new Error(`The server responded with status ${response.status}.`);
       const next = await response.json();
-      if (period !== selected('period')) return; // A newer choice is already loading.
+      if (request !== newest) return;
       render(next);
     } catch (error) {
-      if (period !== selected('period')) return;
+      if (request !== newest) return;
       console.error(error);
       byId('error-detail').textContent = error instanceof Error ? error.message : String(error);
       show('error');

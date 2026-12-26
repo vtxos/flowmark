@@ -1,12 +1,12 @@
 /** @typedef {import('../src/transactions.ts').TransactionalDemand} TransactionalDemand */
 /** @typedef {import('../src/transactions.ts').Observation} Observation */
-/** @typedef {import('../src/transactions.ts').Reading} Reading */
+/** @typedef {import('../src/transactions.ts').Current} Current */
 /** @typedef {import('../src/transactions.ts').InputName} InputName */
-/** @typedef {import('../src/transactions.ts').ComponentName} ComponentName */
+/** @typedef {import('../src/transactions.ts').MetricName} MetricName */
 
 import {
-  belowBorder, byId, cell, createChart, day, dayRange, drawFeeds, drawScore, drawStats, drawTable, explain, formatter, html, inPoints, rate, selected,
-  short, show, signed, spanBefore, start, wholeDay,
+  belowBorder, byId, cell, createChart, day, dayRange, drawFeeds, drawScore, drawStats, drawTable, explain, formatter, html, inPoints, logarithm,
+  percent, selected, short, show, signed, signedDecimal, spanBefore, start, threeDigits, times, wholeDay,
 } from './common.js';
 
 /** @type {Intl.NumberFormatOptions} One decimal, or more if a small amount would otherwise read as zero. */
@@ -14,33 +14,25 @@ const oneDecimal = { minimumFractionDigits: 1, maximumFractionDigits: 1, maximum
 const fixed = formatter(oneDecimal);
 const signedFixed = formatter({ ...oneDecimal, ...signed });
 const whole = formatter({ maximumFractionDigits: 0 });
-const threeDigits = formatter({ minimumSignificantDigits: 3, maximumSignificantDigits: 3 });
-const ratio = rate(2);
 
 /** @param {string} text */
 const bare = (text) => text.replace(/\.0$/, '');
 /** @param {number} n */
 const points = (n) => inPoints(bare(signedFixed(n)));
 /** @param {number} n */
-const indexText = (n) => fixed(belowBorder(n));
+const scoreText = (n) => fixed(belowBorder(n));
 /** @param {number} n */
-const outOf100 = (n) => `${bare(indexText(n))}/100`;
-
-/** @type {Record<ComponentName, { title: string, about: string, format: (n: number) => string, unit: string }>} */
-const MEASURES = {
-  expenditure: { title: 'Settlement expenditure', about: 'The fees that transactions pay, per block', format: threeDigits, unit: 'BTC' },
-  utilisation: { title: 'Network utilisation', about: 'Confirmed transactions per block', format: whole, unit: 'transactions' },
-  congestion: { title: 'Settlement congestion', about: 'Pending transactions, compared with how many are confirmed in a day', format: threeDigits, unit: 'days' },
-  volume: { title: 'Settlement volume', about: 'BTC transferred per day, including coins that stay with the same owner', format: whole, unit: 'BTC' },
-};
+const outOf100 = (n) => `${bare(scoreText(n))}/100`;
+/** @param {number} n */
+const coins = (n) => `${threeDigits(n)} BTC`;
+/** The change that a momentum stands for. @param {number} logarithm */
+const growth = (logarithm) => percent(100 * Math.expm1(logarithm));
 
 /** @type {Record<InputName, [name: string, covers: string]>} */
 const INPUTS = {
   feesSats: ['Fees', 'What transactions pay to miners, without the newly created coins.'],
   blocks: ['Blocks', 'Blocks added to the chain.'],
-  transactions: ['Confirmed transactions', 'Without the one in each block that pays its miner.'],
-  transferredSats: ['BTC transferred', 'Everything these transactions send, change included.'],
-  pending: ['Pending transactions', 'Waiting for a block. This is the average of hourly counts by one node, and other nodes can see different numbers.'],
+  pendingFeesSats: ['Pending fees', 'What all transactions that wait for a block offer together. This is the average of hourly readings by one node, and other nodes can see different amounts.'],
 };
 /** @type {Record<string, string>} */
 const PROVIDERS = {
@@ -58,25 +50,35 @@ const inText = (name) => name.replace(/^[A-Z](?=[a-z])/, (letter) => letter.toLo
 const links = (providers) =>
   list.formatToParts(providers).map(({ value }) => (PROVIDERS[value] ? html('a', { href: PROVIDERS[value] }, value) : value));
 
-/** @type {import('./common.js').ChartSpec<TransactionalDemand>[]} */
+/** Says so if a figure lacks a part of its history. @param {Observation} o @param {Observation['provisional'][number]} metric */
+const mark = (o, metric) => (o.provisional.includes(metric) ? 'Provisional' : '');
+
+/** @type {(import('./common.js').ChartSpec<TransactionalDemand> & { metric: MetricName })[]} */
 const CHARTS = [
   {
-    metric: 'score', form: 'line', title: 'Transactional Demand Index', ticks: [0, 20, 40, 60, 80, 100],
-    sub: ({ period }) => `${period === 1 ? 'Each day' : `Each period of ${period} days`} compared with the year before it`,
+    metric: 'score', form: 'line', title: 'Transactional demand', ticks: [0, 20, 40, 60, 80, 100],
+    sub: ({ period }) => `Adjusted fees of ${period === 1 ? 'each day' : `each ${period} days`}, ranked against those of the 365 days before`,
     format: outOf100, tick: short,
-    note: (/** @type {Observation} */ { momentum, unavailable }, { period }) =>
-      (momentum === null ? `Change unavailable. ${explain(unavailable.momentum)}` : `${points(momentum)} from ${spanBefore(period)}`),
+    note: (/** @type {Observation} */ o, { period }) =>
+      `${o.scoreChange === null ? `Change unavailable. ${explain(o.unavailable.scoreChange)}` : `${points(o.scoreChange)} from ${spanBefore(period)}.`} ${mark(o, 'score')}`,
   },
   {
-    metric: 'momentum', form: 'bars', title: 'Momentum', baseline: 0,
-    sub: ({ period }) => `Change in the index from ${spanBefore(period)}, in index points`,
-    format: points, tick: short,
+    metric: 'adjustedFeesPerBlock', form: 'line', title: 'Adjusted fees per block', baseline: 0,
+    sub: ({ period }) => `A model estimate: fees per block${period === 1 ? '' : ` over ${period} days`}, times the multiplier from pending fees and momentum`,
+    format: coins, tick: short,
+    note: (/** @type {Observation} */ o) => `${coins(o.feesPerBlock ?? 0)}${o.multiplier === null ? '' : ` ${times(o.multiplier)}`}. ${mark(o, 'adjustedFeesPerBlock')}`,
   },
-  ...Object.entries(MEASURES).map(([metric, { title, about, format, unit }]) => /** @type {const} */ ({
-    metric, form: 'line', title, baseline: 0,
-    sub: (/** @type {TransactionalDemand} */ { period }) => (period === 1 ? about : `${about}, over ${period} days`),
-    format: (/** @type {number} */ n) => `${format(n)} ${unit}`, tick: short,
-  })),
+  {
+    metric: 'pendingFeesBtc', form: 'line', title: 'Pending fees', baseline: 0,
+    sub: ({ period }) => `What all waiting transactions offer together, on average ${period === 1 ? 'over the day' : `over ${period} days`}`,
+    format: coins, tick: short,
+  },
+  {
+    metric: 'pendingBlocks', form: 'line', title: 'Pending fees in blocks', baseline: 0,
+    sub: () => 'How many blocks’ worth of the current fees are waiting. It can’t tell how long a confirmation takes.',
+    format: (n) => `${threeDigits(n)} blocks`, tick: short,
+    note: (/** @type {Observation} */ { medianPendingBlocks: median }) => (median === null ? '' : `The median before was ${threeDigits(median)}`),
+  },
 ];
 
 const charts = CHARTS.map((spec) => createChart(spec));
@@ -85,81 +87,57 @@ byId('charts').append(...charts.map((chart) => chart.card));
 /** @type {TransactionalDemand} */
 let data;
 
-/** @param {Reading} now */
-function renderGauge({ startDate, endDate, score, label, momentum, unavailable }) {
-  const { period, previous, dataset, expectedDate, lastCompleteDate, coverage } = data;
+/** @param {Current} now */
+function renderGauge(now) {
+  const { period, expectedDate, lastCompleteDate, method: { version, lookback, pendingWeight, momentumWeight } } = data;
+  const { date, score, label, scoreChange, feesPerBlock, feeMomentum, earlierPending, earlierPendingAboveZero, earlierMomentum, earlierAdjusted } = now;
+  const reason = (/** @type {MetricName} */ metric) => explain(now.unavailable[metric]);
   const before = spanBefore(period);
-  drawScore(score, score === null ? '—' : bare(indexText(score)), `Transactional Demand Index: ${score === null ? 'unavailable' : `${outOf100(score)} · ${label}`}`);
-  byId('verdict').textContent = label ?? 'Index unavailable';
+  drawScore(score, score === null ? '—' : bare(scoreText(score)), `Transactional demand: ${score === null ? 'unavailable' : `${outOf100(score)} · ${label}`}`);
+  byId('verdict').textContent = label ?? 'Score unavailable';
 
+  const paid = feesPerBlock === null ? '' : `Transactions paid ${coins(feesPerBlock)} per block ${period === 1 ? 'on' : `in the ${period} days to`} ${wholeDay(date)}.`;
   const moved =
-    momentum === null ? `Its change from ${before} is unavailable. ${explain(unavailable.momentum)}`
-    : momentum === 0 ? `The index is the same as for ${before}.`
-    : `The index ${momentum > 0 ? 'rose' : 'fell'} by ${points(Math.abs(momentum)).replace('+', '')} from ${before}.`;
-  byId('sentence').textContent = label === null
-    ? explain(unavailable.score)
-    : `${period === 1 ? 'On' : `In the ${period} days to`} ${wholeDay(endDate)}, the pressure on Bitcoin’s own settlement network was ${label.toLowerCase()} compared with the past year. ${moved}`;
+    scoreChange === null ? `The score’s change from ${before} is unavailable. ${reason('scoreChange')}`
+    : scoreChange === 0 ? `The score is the same as for ${before}.`
+    : `The score ${scoreChange > 0 ? 'rose' : 'fell'} by ${points(Math.abs(scoreChange)).replace('+', '')} from ${before}.`;
+  byId('sentence').textContent = [paid, now.interpretation, score === null ? `The score is unavailable. ${reason('score')}` : moved].filter(Boolean).join(' ');
 
-  const status = dataset === 'synthetic' ? 'Invented demo data' : (lastCompleteDate ?? '') < expectedDate ? `Delayed. ${day(expectedDate)} should be complete by now` : 'Up to date';
-  const providers = [...new Set(coverage.flatMap((input) => input.providers))];
+  const earlier = Math.min(earlierPending, earlierPendingAboveZero);
+  byId('provisional').hidden = !now.provisional.length;
+  byId('provisional').replaceChildren(
+    html('strong', {}, 'Provisional:'),
+    Math.min(earlier, earlierMomentum, earlierAdjusted) === lookback
+      ? ` some of the ${lookback} earlier readings are provisional themselves.`
+      : ` pending fees are compared with ${earlier} of ${lookback} earlier days, momentum with ${earlierMomentum}${score === null ? '' : `, and the adjusted fees with ${earlierAdjusted}`}.`,
+  );
+
+  /** @type {(metric: MetricName, format: (n: number) => string, ...notes: (string | false)[]) => [value: string, note: string]} */
+  const stat = (metric, format, ...notes) => {
+    const value = now[metric];
+    return [value === null ? 'Unavailable' : format(value), [value === null && reason(metric), ...notes].filter(Boolean).join(' ')];
+  };
+  const most = pendingWeight + momentumWeight;
   drawStats([
-    ['Momentum', momentum === null ? 'Unavailable' : points(momentum), momentum === null ? explain(unavailable.momentum) : `Change in the index from ${before}`],
-    [
-      'Previous score', previous?.score == null ? 'Unavailable' : outOf100(previous.score),
-      previous?.score == null ? explain(previous?.unavailable.score ?? unavailable.momentum) : `${previous.label}, ${dayRange(previous.startDate, previous.endDate)}`,
-    ],
-    [period === 1 ? 'Gauge day' : 'Gauge period', dayRange(startDate, endDate), `${period === 1 ? 'A full day' : `${period} full days`} in UTC`],
-    ['Latest complete day', lastCompleteDate ? day(lastCompleteDate) : 'None', status],
-    ['Data source', dataset === 'synthetic' ? 'Generated' : `${providers.length} public source${providers.length === 1 ? '' : 's'}`, list.format(providers)],
+    ['Fees per block', ...stat('feesPerBlock', coins,
+      feeMomentum !== null && `${growth(feeMomentum)} from ${before}. As a logarithm, this momentum is ${logarithm(feeMomentum)}.`)],
+    ['Pending fees', ...stat('pendingFeesBtc', coins, `What all waiting transactions offer together, on average over ${period === 1 ? 'the day' : `${period} days`}.`)],
+    ['Pending fees in blocks', ...stat('pendingBlocks', threeDigits,
+      'At the current fees per block.',
+      now.medianPendingBlocks !== null && `The median is ${threeDigits(now.medianPendingBlocks)}, from ${earlierPending} of ${lookback} earlier days.`)],
+    ['Multiplier', ...stat('multiplier', times,
+      now.multiplier !== null && `${signedDecimal(now.pendingAdjustment ?? 0)} from pending fees and ${signedDecimal(now.momentumAdjustment ?? 0)} from momentum. It stays between ${1 - most} and ${1 + most}.`,
+      ...Object.values(now.fallbacks).map(explain))],
+    ['Adjusted fees per block', ...stat('adjustedFeesPerBlock', coins,
+      now.adjustedFeesPerBlock !== null && `A model estimate.${score === null ? '' : ` The score ranks it among ${earlierAdjusted} of ${lookback} earlier ones.`}`)],
+    ['Latest complete day', lastCompleteDate ? day(lastCompleteDate) : 'None',
+      data.dataset !== 'synthetic' && (lastCompleteDate ?? '') < expectedDate ? `Delayed. ${day(expectedDate)} should be complete by now` : 'In UTC, with fees, blocks and pending fees'],
   ]);
+  byId('version').textContent = String(version);
 }
 
-/** @param {Reading} now */
-function renderComponents(now) {
-  const { components, largestDriver, momentum } = now;
-  const largest = components.find(({ name }) => name === largestDriver);
-  byId('driver').textContent =
-    largest ? `${MEASURES[largest.name].title} changed most, by ${points(largest.pointsChange ?? 0)}.`
-    : momentum === null ? `The change from ${spanBefore(data.period)} is unavailable.`
-    : `No measure changed from ${spanBefore(data.period)}.`;
-
-  /** @type {(title: (Node | string)[], ...numbers: string[]) => HTMLElement} */
-  const row = (title, ...numbers) =>
-    html('tr', { role: 'row' }, html('th', { role: 'rowheader', scope: 'row' }, ...title), ...numbers.map((text) => html('td', { role: 'cell' }, text)));
-  byId('components').replaceChildren(
-    ...components.map((component) => {
-      const { name, unit, weight, value, unavailable: why } = component;
-      const { title, format } = MEASURES[name];
-      return row(
-        [
-          title,
-          ...(component === largest ? ['\u2002', html('em', {}, 'Largest change')] : []),
-          html('small', {}, value === null ? '' : `${format(value)} ${unit}`),
-          html('small', {}, explain(why.value ?? why.percentile)),
-        ],
-        cell('percentile', fixed)(component), `${weight}%`, cell('points', fixed)(component), cell('pointsChange', signedFixed)(component),
-      );
-    }),
-    row(['Index'], '', '100%', cell('score', indexText)(now), cell('momentum', signedFixed)(now)),
-  );
-  // The method section gets its weights from the same answer.
-  byId('measures').replaceChildren(
-    ...components.map(({ name, weight }) => html('li', {}, html('strong', {}, `${MEASURES[name].title}, ${weight}%.`), ` ${MEASURES[name].about}.`)),
-  );
-  byId('version').textContent = String(data.method.version);
-}
-
-/** @param {Reading} now */
-function renderBlocks({ blockProduction: { actual, expected, ratioPct }, unavailable }) {
-  drawStats([
-    ['Share of the expected blocks', ratioPct === null ? 'Unavailable' : ratio(ratioPct), explain(unavailable.blockRatioPct)],
-    ['Actual blocks', actual === null ? 'Unavailable' : whole(actual), ''],
-    ['Expected blocks', whole(expected), `${data.method.blocksPerDay} a day, the pace Bitcoin aims for`],
-  ], 'block-stats');
-}
-
-/** @param {Reading} now */
-function renderSources({ startDate, endDate, score }) {
+/** @param {Current} now */
+function renderSources({ startDate, date, score }) {
   const { coverage, dataset, expectedDate } = data;
   const isReal = dataset === 'real';
   const late = drawFeeds(data, coverage.map(({ input, providers, ...stored }) => ({
@@ -168,7 +146,7 @@ function renderSources({ startDate, endDate, score }) {
     ...stored,
   })));
   byId('delayed').textContent =
-    `Delayed data. ${day(expectedDate)} should be complete by now, but it still lacks ${list.format(late.map(({ name }) => inText(name)))}.${score === null ? '' : ` The gauge shows ${dayRange(startDate, endDate)}.`}`;
+    `Delayed data. ${day(expectedDate)} should be complete by now, but it still lacks ${list.format(late.map(({ name }) => inText(name)))}.${score === null ? '' : ` The gauge shows ${dayRange(startDate, date)}.`}`;
   byId('feeds-sub').textContent = isReal
     ? 'Everything comes from free public sources. mempool.space fills in the newest day until Bitcoin Visuals has it.'
     : 'These values are invented.';
@@ -179,29 +157,30 @@ function coverage(o) {
   const names = /** @type {InputName[]} */ (Object.keys(INPUTS));
   const missing = names.filter((name) => o[name] === null).map((name) => inText(INPUTS[name][0]));
   if (missing.length) return missing.length === names.length ? 'No data' : `Partial, without ${list.format(missing)}`;
-  return o.coverage === 1 ? 'Complete' : `Partial, ${whole(24 * (o.coverage ?? 0))} of 24 hourly counts of pending transactions`;
+  return o.coverage === 1 ? 'Complete' : `Partial, ${whole(24 * (o.coverage ?? 0))} of 24 hourly readings of pending fees`;
 }
 
 /** Draws the chosen range in the charts and the table. */
 function renderRange() {
   const observations = data.observations.slice(-selected('range'));
   for (const chart of charts) chart.update(data, observations);
-  /** @type {(sats: number) => string} */
-  const coins = (sats) => whole(sats / 1e8);
+  /** @type {(metric: Observation['provisional'][number], format: (n: number) => string) => (o: Observation) => string} */
+  const marked = (metric, format) => (o) => `${cell(metric, format)(o)}${mark(o, metric) && ', provisional'}`;
+  const inCoins = (/** @type {number} */ sats) => threeDigits(sats / 1e8);
   drawTable([
     ['Day (UTC)', (/** @type {Observation} */ o) => day(o.date)],
-    [`${data.period}-day index`, cell('score', indexText)],
-    ['Momentum, points', cell('momentum', signedFixed)],
-    ['Fees per block, BTC', cell('expenditure', threeDigits)],
-    ['Transactions per block', cell('utilisation', whole)],
-    ['Congestion, days', cell('congestion', threeDigits)],
-    ['BTC transferred per day', cell('volume', whole)],
-    ['Blocks, share of expected', cell('blockRatioPct', ratio)],
-    ['Fees that day, BTC', cell('feesSats', (n) => threeDigits(n / 1e8))],
+    [`${data.period}-day score`, marked('score', scoreText)],
+    ['Change, points', cell('scoreChange', signedFixed)],
+    ['Adjusted fees per block, BTC', marked('adjustedFeesPerBlock', threeDigits)],
+    ['Fees per block, BTC', cell('feesPerBlock', threeDigits)],
+    ['Multiplier', cell('multiplier', times)],
+    ['Pending fees, BTC', cell('pendingFeesBtc', threeDigits)],
+    ['In blocks', cell('pendingBlocks', threeDigits)],
+    ['Median before', cell('medianPendingBlocks', threeDigits)],
+    ['Momentum', cell('feeMomentum', logarithm)],
+    ['Fees that day, BTC', cell('feesSats', inCoins)],
     ['Blocks that day', cell('blocks', whole)],
-    ['Transactions that day', cell('transactions', whole)],
-    ['Pending that day', cell('pending', whole)],
-    ['BTC transferred that day', cell('transferredSats', coins)],
+    ['Pending fees that day, BTC', cell('pendingFeesSats', inCoins)],
     ['Coverage', coverage],
   ], observations);
 }
@@ -212,14 +191,12 @@ function render(next) {
   const { current, dataset, expectedDate, lastCompleteDate } = data;
   if (!current) return show('empty');
   const isSynthetic = dataset === 'synthetic';
-  byId('badge').textContent = isSynthetic ? 'Synthetic demo data' : `Data through ${day(current.endDate)} · ${(lastCompleteDate ?? '') < expectedDate ? 'delayed' : 'not live'}`;
+  byId('badge').textContent = isSynthetic ? 'Synthetic demo data' : `Data through ${day(current.date)} · ${(lastCompleteDate ?? '') < expectedDate ? 'delayed' : 'not live'}`;
   byId('badge').hidden = false;
   byId('synthetic').hidden = !isSynthetic;
 
   show('dashboard');
   renderGauge(current);
-  renderComponents(current);
-  renderBlocks(current);
   renderSources(current);
   renderRange();
 }

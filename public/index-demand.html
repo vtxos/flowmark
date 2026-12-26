@@ -75,9 +75,9 @@
           <p class="dates"></p>
           <p class="value"></p>
           <p class="why"></p>
-          <details id="adjustment" hidden>
+          <details hidden>
             <summary>How momentum changed it</summary>
-            <dl class="stats" id="steps"></dl>
+            <dl class="stats" id="etf-steps"></dl>
           </details>
         </section>
         <section id="futures" aria-labelledby="futures-title" aria-busy="true">
@@ -91,6 +91,10 @@
           <p class="dates"></p>
           <p class="value"></p>
           <p class="why"></p>
+          <details hidden>
+            <summary>How open interest and funding changed it</summary>
+            <dl class="stats" id="futures-steps"></dl>
+          </details>
         </section>
         <section id="onchain" aria-labelledby="onchain-title" aria-busy="true">
           <h2 id="onchain-title"><a href="/transactions">On-chain</a></h2>
@@ -103,6 +107,10 @@
           <p class="dates"></p>
           <p class="value"></p>
           <p class="why"></p>
+          <details hidden>
+            <summary>How pending fees and momentum changed it</summary>
+            <dl class="stats" id="onchain-steps"></dl>
+          </details>
         </section>
       </div>
     </section>
@@ -110,16 +118,17 @@
     <section class="card prose" aria-labelledby="about-title">
       <h2 id="about-title">How it works</h2>
       <p>The index is the average of three scores, each with a weight of ⅓. A score ranks a reading among those before it: 0 is below all of them, 100 is above all of them, and 50 is the midpoint.</p>
-      <p>While part of their history is missing, the ETF and futures scores rank a reading among the values there are, and the index is provisional. Each of the two needs at least 80% of its history, and the on-chain score needs all of it. An ETF score also stays provisional while the readings it is compared with had a shorter history of their own. Missing days are never filled in.</p>
+      <p>While part of its history is missing, a score ranks a reading among the values there are, and the index is provisional. Each score needs at least 80% of its history. It also stays provisional while the readings it is compared with had a shorter history of their own. Missing days are never filled in.</p>
       <p>An index of 70 is a blend of three scores. It doesn’t mean that demand grew by 70% or that the whole market is at its 70th percentile, and it doesn’t forecast Bitcoin’s price.</p>
       <ul>
-        <li><strong>Spot ETFs.</strong> The change in what U.S. spot Bitcoin ETFs hold, in percent of what they held when the period began. Momentum strengthens or softens it by up to half, and the result is ranked against those of the 252 sessions before it. Momentum counts nowhere else in the index. <span id="etf-source"></span></li>
-        <li><strong>Futures.</strong> By how much takers bought more than they sold, or sold more than they bought, in percent of both together. It is ranked against the 365 values before it. <span id="futures-source"></span></li>
-        <li><strong>On-chain.</strong> The Transactional Demand Index, which already compares its four measures with the past year. It counts as it is. <span id="onchain-source"></span></li>
+        <li><strong>Spot ETFs.</strong> The change in what U.S. spot Bitcoin ETFs hold, in percent of what they held when the period began. Momentum strengthens or softens it by up to half, and the result is ranked against those of the 252 sessions before it. <span id="etf-source"></span></li>
+        <li><strong>Futures.</strong> The natural logarithm of what takers bought divided by what they sold. Growth in open interest and unusual funding strengthen or weaken it by up to half, and the result is ranked against those of the 365 days before it. <span id="futures-source"></span></li>
+        <li><strong>On-chain.</strong> What transactions pay in fees per block. Pending fees and momentum strengthen or weaken it by up to half, and the result is ranked against those of the 365 days before it. <span id="onchain-source"></span></li>
       </ul>
-      <p>Every score is relative. A small outflow can score high after a year of larger ones, so each reading keeps its sign. Congestion can come from slower block production, and futures buying can include traders who close short positions.</p>
+      <p>These adjustments are modelling choices, not proven predictions. Each of them is part of one score and counts nowhere else.</p>
+      <p>Every score is relative. A small outflow can score high after a year of larger ones, so each reading keeps its sign. Fees can rise because blocks come slowly, and futures buying can include traders who close short positions.</p>
       <p>A week ends when Friday is over in UTC, and for ETFs with their last trading session by then. The week before is compared over the same three periods. The other pages show their newest day, so their readings can differ.</p>
-      <p>The labels are a first choice: very low below 20, low from 20, typical from 40, high from 60 and very high from 80. Corporate treasuries, spot trading, miners, open interest, funding and price changes are left out. All figures are rounded. This is version <span id="version"></span> of the method.</p>
+      <p>The labels are a first choice: very low below 20, low from 20, typical from 40, high from 60 and very high from 80. Corporate treasuries, spot trading, miners and price changes are left out. All figures are rounded. This is version <span id="version"></span> of the method.</p>
     </section>
   </main>
 </body>

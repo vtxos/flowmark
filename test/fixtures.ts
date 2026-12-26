@@ -4,7 +4,9 @@ import { formatHoldings } from '../scripts/seed-holdings.ts';
 import type { DailyFlow } from '../scripts/seed.ts';
 import { tradingSessions } from '../src/calendar.ts';
 import type { FundRecord, SessionRow } from '../src/demand.ts';
+import type { FuturesDay } from '../src/futures.ts';
 import { SESSION_ROWS } from '../src/holdings.ts';
+import type { TransactionsDay } from '../src/transactions.ts';
 
 /** Consecutive trading sessions for generated data. The first is a Tuesday after a holiday. */
 export const SESSIONS = tradingSessions('2024-01-02', '2026-12-23');
@@ -59,8 +61,8 @@ export function wander(count: number, start = 100_000): number[] {
   return pseudoRandom(count).map((n) => (btc = Math.round(btc * (1 + n / 1e6) * 1e8) / 1e8));
 }
 
-/** The known ones among the 252 values before position `i`. */
-export const yearBefore = (values: number[], i: number) => values.slice(Math.max(0, i - 252), i).filter((value) => !Number.isNaN(value));
+/** The known ones among the 252 values before position `i`, or among more of them. */
+export const yearBefore = (values: number[], i: number, count = 252) => values.slice(Math.max(0, i - count), i).filter((value) => !Number.isNaN(value));
 /** Every step from closing balances to adjusted rates, worked out the long way. NaN stands for a value that is missing. */
 export function stepsOf(closes: number[], period: number) {
   const rates = closes.map((close, i) => (100 * (close - closes[i - period])) / closes[i - period]);
@@ -74,3 +76,48 @@ export function stepsOf(closes: number[], period: number) {
   const adjusted = rates.map((rate, i) => rate + 0.5 * Math.abs(rate) * Math.tanh(momentum[i] / volatility[i]));
   return { rates, momentum, volatility, adjusted };
 }
+
+const meanOf = (values: number[]) => values.reduce((sum, value) => sum + value, 0) / values.length;
+/** What is usual among the known values of the 365 days before position `i`. NaN with fewer than `least` of them. */
+function usual(values: number[], i: number, least: number) {
+  const earlier = yearBefore(values, i, 365).sort((a, b) => a - b);
+  if (earlier.length < least) return { median: NaN, deviation: NaN };
+  const half = Math.floor(earlier.length / 2);
+  const mean = meanOf(earlier);
+  return {
+    median: earlier.length % 2 ? earlier[half] : (earlier[half - 1] + earlier[half]) / 2,
+    deviation: Math.sqrt(meanOf(earlier.map((value) => (value - mean) ** 2))),
+  };
+}
+/** The sum of an input over the days that end on position `i`. NaN if any of them is missing. */
+const sumOver = <Day>(days: Day[], input: (day: Day) => number | null, i: number, period: number) =>
+  i < period - 1 ? NaN : days.slice(i - period + 1, i + 1).reduce((sum, day) => sum + (input(day) ?? NaN), 0);
+
+/** Every step from daily futures data to the adjusted pressure, worked out the long way. The days must follow each other. */
+export function pressureSteps(days: FuturesDay[], period: number) {
+  const imbalance = days.map((_, i) => Math.log(sumOver(days, (day) => day.takerBuyUsd, i, period) / sumOver(days, (day) => day.takerSellUsd, i, period)));
+  const btc = days.map((day) => (day.openInterestUsd ?? NaN) / (day.closeUsd ?? NaN));
+  const growth = btc.map((now, i) => 100 * (now / btc[i - period] - 1));
+  const funding = days.map((_, i) => sumOver(days, (day) => day.fundingRatePct, i, period) / period);
+  const multiplier = days.map((_, i) => {
+    const { median, deviation } = usual(funding, i, 30);
+    return 1 + 0.3 * Math.tanh(growth[i] / usual(growth, i, 30).deviation) + 0.2 * Math.tanh((Math.sign(imbalance[i]) * (funding[i] - median)) / deviation);
+  });
+  return { imbalance, growth, funding, multiplier, adjusted: imbalance.map((value, i) => value * multiplier[i]) };
+}
+
+/** Every step from daily on-chain data to the adjusted fees per block, like `pressureSteps`. There must be fees and something pending every day. */
+export function feeSteps(days: TransactionsDay[], period: number) {
+  const fees = days.map((_, i) => sumOver(days, (day) => day.feesSats, i, period) / 1e8 / sumOver(days, (day) => day.blocks, i, period));
+  const pending = days.map((_, i) => sumOver(days, (day) => day.pendingFeesSats, i, period) / period / 1e8);
+  const ratio = pending.map((btc, i) => btc / fees[i]);
+  const logarithm = ratio.map((value) => Math.log(value));
+  const momentum = fees.map((now, i) => Math.log(now / fees[i - period]));
+  const multiplier = days.map((_, i) =>
+    1 + 0.3 * Math.tanh(Math.log(ratio[i] / usual(ratio, i, 292).median) / usual(logarithm, i, 292).deviation) + 0.2 * Math.tanh(momentum[i] / usual(momentum, i, 292).deviation));
+  return { fees, pending, ratio, momentum, multiplier, adjusted: fees.map((value, i) => value * multiplier[i]) };
+}
+
+/** Where a value ranks among others, from 0 to 100, with ties counting half. */
+export const plainRank = (value: number, others: number[]) =>
+  (100 * (others.filter((other) => other < value).length + 0.5 * others.filter((other) => other === value).length)) / others.length;

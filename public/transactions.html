@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Transactional Demand Index · Flowmark</title>
-  <meta name="description" content="How much pressure there is on Bitcoin’s own settlement network, from 0 to 100, compared with the past year.">
+  <title>Bitcoin transactional demand · Flowmark</title>
+  <meta name="description" content="How much Bitcoin transactions pay per block, strengthened or weakened by pending fees and momentum, from 0 to 100 compared with the past year.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7'/%3E%3Cpath d='M6 21a10 10 0 0 1 20 0' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Ccircle cx='16' cy='21' r='2.5' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="preload" href="/fonts/space-mono-700.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
@@ -45,7 +45,8 @@
 
       <section class="card hero" aria-labelledby="title">
         <div class="gauge">
-          <h1 id="title">Transactional Demand Index</h1>
+          <h1 id="title">Transactional demand</h1>
+          <p>How much do Bitcoin transactions pay per block, strengthened or weakened by pending fees and momentum, compared with the past year?</p>
           <div class="control">
             <span id="period-label">Gauge period</span>
             <div class="segments" id="period" role="radiogroup" aria-labelledby="period-label">
@@ -79,33 +80,10 @@
           </div>
           <h2 id="verdict"></h2>
           <p id="sentence"></p>
+          <p id="provisional" hidden></p>
         </div>
         <dl class="stats" id="stats"></dl>
       </section>
-
-      <div class="pair">
-        <section class="card" aria-labelledby="components-title">
-          <h2 id="components-title">What moved the gauge?</h2>
-          <p class="lead" id="driver"></p>
-          <p class="sub">Percentile × weight gives the points of each measure. They add up to the index, and their changes to its momentum. The figures are rounded.</p>
-          <!-- On a phone each row becomes a grid. The roles keep it a table for screen readers. -->
-          <table class="components" role="table" aria-labelledby="components-title">
-            <thead role="rowgroup">
-              <tr role="row">
-                <th role="columnheader">Measure</th><th role="columnheader">Percentile</th><th role="columnheader">Weight</th><th role="columnheader">Points</th><th role="columnheader">Change</th>
-              </tr>
-            </thead>
-            <tbody id="components" role="rowgroup"></tbody>
-          </table>
-        </section>
-
-        <section class="card" aria-labelledby="blocks-title">
-          <h2 id="blocks-title">Block production</h2>
-          <p class="sub">For comparison only. It has no weight in the index.</p>
-          <dl class="stats" id="block-stats"></dl>
-          <p class="sub">A low ratio can help explain rising fees or a growing backlog, but it doesn’t prove that it caused them.</p>
-        </section>
-      </div>
 
       <div class="toolbar">
         <div class="control">
@@ -117,18 +95,22 @@
             <label><input type="radio" name="range" value="365" aria-label="1Y, 365 days" autocomplete="off">1Y</label>
           </div>
         </div>
-        <p class="legend"><span><i class="key in"></i>Index rose</span> <span><i class="key out"></i>Index fell</span></p>
       </div>
       <div class="charts" id="charts"></div>
 
       <section class="card prose" aria-labelledby="about-title">
         <h2 id="about-title">How to read this page</h2>
-        <p>The gauge shows how much pressure there is on Bitcoin’s own settlement network, compared with the past year. A score of 77 means 77 index points out of 100. It doesn’t mean that demand grew by 77%, or that 77% of users made payments.</p>
-        <p>Four measures make up the index, each with its own weight:</p>
-        <ul id="measures"></ul>
-        <p>Each measure is ranked against the 365 values just before it. Its percentile says how many of them are lower, with ties counting half, so a new high gets 100 and a new low gets 0. The weights are research assumptions, and this is version <span id="version"></span> of the method.</p>
-        <p>The index is very weak below 20, weak from 20, moderate from 40, strong from 60 and very strong from 80.</p>
-        <p>Many payments batched into one transaction, wallets that merge their coins, change that returns to the sender and the pace of block production all move these numbers too. They can’t show why anyone makes a transaction, and congestion doesn’t predict how long a confirmation takes.</p>
+        <p>The gauge starts with the fees per block: all fees that transactions paid over the chosen days, divided by the number of blocks. It doesn’t include the newly created coins.</p>
+        <p>Two adjustments strengthen or weaken that amount. Together they multiply it by a number between 0.5 and 1.5:</p>
+        <ul>
+          <li><strong>Pending fees, up to 0.30.</strong> What all waiting transactions offer together, counted in blocks. A value of 3 means that three blocks’ worth of the current fees are waiting. Above the median of the 365 days before, they strengthen the reading, and below it they weaken it.</li>
+          <li><strong>Momentum, up to 0.20.</strong> The change in fees per block from the period before, as a natural logarithm. A rise strengthens the reading, and a fall weakens it.</li>
+        </ul>
+        <p>How much each of them counts depends on how widely it varied over the 365 days before. The limits are modelling choices, not proven predictions.</p>
+        <p>When fees per block rise while the pending fees stay the same, these are worth fewer blocks. One adjustment falls while the other rises, so the reading doesn’t always rise with the fees. The number of blocks also can’t tell how long a confirmation takes.</p>
+        <p>The score ranks the adjusted fees against those of the 365 days before, whose periods overlap: 0 is below all of them and 100 is above all of them. Each of them only uses what was known at the time. Both adjustments and the score need at least 292 of their 365 days. While any of them are missing, the figures are provisional. The Bitcoin Demand Index uses the same score.</p>
+        <p>A score of 77 doesn’t mean that demand grew by 77%, or that 77% of users made payments. It is very weak below 20, weak from 20, moderate from 40, strong from 60 and very strong from 80. This is version <span id="version"></span> of the method.</p>
+        <p>The adjusted fees are a model estimate, and nobody paid that amount. Payments batched into one transaction and blocks that come faster or slower than usual move these numbers too. They can’t show why anyone makes a transaction.</p>
         <p>A day runs from midnight to midnight UTC and counts once it is over, weekends included.</p>
       </section>
 

@@ -1,12 +1,12 @@
 /** @typedef {import('../src/futures.ts').FuturesDemand} FuturesDemand */
 /** @typedef {import('../src/futures.ts').Observation} Observation */
 /** @typedef {import('../src/futures.ts').Current} Current */
-/** @typedef {Exclude<keyof Current, 'interpretation' | 'fundingInterpretation'>} ReadingName */
+/** @typedef {import('../src/futures.ts').MetricName} MetricName */
 /** @typedef {import('./common.js').ChartSpec<FuturesDemand> & { metric: keyof Observation, note: (o: Observation, data: FuturesDemand) => string }} FuturesChart */
 
 import {
-  btc, byId, cell, createChart, day, decimal, drawDial, drawFeeds, drawStats, drawTable, explain, formatter, percent, rate, selected, short,
-  shortUsd, show, signedDecimal, spanBefore, start, wholeDay,
+  btc, byId, cell, createChart, day, decimal, drawDial, drawFeeds, drawStats, drawTable, explain, formatter, html, logarithm, nth, percent, rate,
+  selected, short, shortUsd, show, signedDecimal, spanBefore, start, times, wholeDay,
 } from './common.js';
 
 const DOCS = 'https://docs.cryptoquant.com/api-reference/btc-market-data/';
@@ -23,14 +23,16 @@ const billions = formatter({ style: 'currency', currency: 'USD', notation: 'comp
 const funding = rate(4);
 const exactFunding = rate(6);
 
+/** Says so if a figure lacks a part of its history. @param {Observation} o @param {Observation['provisional'][number]} metric */
+const mark = (o, metric) => (o.provisional.includes(metric) ? 'Provisional' : '');
+
 /** @type {FuturesChart[]} */
 const CHARTS = [
   {
-    metric: 'imbalancePct', form: 'bars', title: 'Taker imbalance', baseline: 0,
-    sub: ({ period }) => `${period === 1 ? 'Daily taker' : 'Taker'} buys minus sells${period === 1 ? '' : ` over ${period} days`}, as a percentage of both`,
-    format: percent, tick: (n) => `${short(n)}%`,
-    note: ({ imbalanceChangePp: change, unavailable }, { period }) =>
-      (change === null ? `Change unavailable. ${explain(unavailable.imbalanceChangePp)}` : `${signedDecimal(change)} percentage points from ${spanBefore(period)}`),
+    metric: 'adjustedPressure', form: 'bars', title: 'Adjusted futures pressure', baseline: 0,
+    sub: ({ period }) => `ln(taker buys ÷ taker sells) ${period === 1 ? 'of each day' : `over ${period} days`}, times the multiplier from open interest and funding`,
+    format: logarithm, tick: short,
+    note: (o) => `${logarithm(o.logImbalance ?? 0)} ${times(o.multiplier ?? 1)}. ${mark(o, 'adjustedPressure')}`,
   },
   {
     metric: 'takerBuyUsd', against: 'takerSellUsd', form: 'bars', title: 'Daily taker buys and sells', baseline: 0,
@@ -59,54 +61,67 @@ byId('charts').append(...charts.map((chart) => chart.card));
 /** @type {FuturesDemand} */
 let data;
 
-/**
- * @param {Current} now
- * @param {string} newest The newest day of any feed.
- */
-function renderGauge(now, newest) {
-  const { period, observations, lastCompleteDate } = data;
-  const { imbalancePct: imbalance, imbalanceChangePp: change, openInterestBtc, openInterestChangePct, averageFundingPct } = now;
-  drawDial('Taker imbalance', imbalance.value, observations.map((o) => o.imbalancePct));
+/** Everything beside the gauge belongs to its own day, the newest one that all four sources have. @param {Current} current */
+function renderGauge({ adjusted: now, interpretation, averageFundingPct, fundingInterpretation }) {
+  const { period, observations, lastCompleteDate, method: { version, lookback, openInterestWeight, fundingWeight } } = data;
+  const { date, logImbalance, adjustedPressure, adjustedChange: change, adjustedPercentile, earlierOpenInterest, earlierFunding, earlierAdjusted, fallbacks } = now;
+  const reason = (/** @type {MetricName} */ metric) => explain(now.unavailable[metric]);
+  drawDial('Adjusted futures pressure', adjustedPressure, observations.map((o) => o.adjustedPressure), logarithm, '');
 
-  const span = period === 1 ? 'on' : `in the ${period} days to`;
+  const [verdict, ...effect] = interpretation.split(/(?<=\.) /);
+  byId('verdict').textContent = verdict.replace(/\.$/, '');
   const before = spanBefore(period);
   const changed =
-    change.value === null ? `. Its change from ${before} is unavailable. ${explain(change.unavailable)}`
-    : change.value === 0 ? `, the same as ${before}.`
-    : `, ${change.value > 0 ? 'up' : 'down'} ${decimal(Math.abs(change.value))} percentage points from ${before}.`;
-  byId('verdict').textContent = now.interpretation;
-  byId('sentence').textContent = [
-    imbalance.value === null || !imbalance.date
-      ? explain(imbalance.unavailable)
-      : `Taker imbalance was ${percent(imbalance.value)} ${span} ${wholeDay(imbalance.date)}${changed}`,
-    imbalance.value !== null && openInterestChangePct.value !== null && openInterestChangePct.date && openInterestChangePct.date !== imbalance.date
-      ? `Open interest ends on ${wholeDay(openInterestChangePct.date)}, so the two aren’t read together.`
-      : '',
-    averageFundingPct.value !== null && averageFundingPct.date === imbalance.date ? now.fundingInterpretation : '',
-  ].filter(Boolean).join(' ');
+    change === null ? `Its change from ${before} is unavailable. ${reason('adjustedChange')}`
+    : change === 0 ? `It is the same as ${before}.`
+    : `It is ${change > 0 ? 'up' : 'down'} ${logarithm(Math.abs(change)).replace('+', '')} from ${before}.`;
+  byId('sentence').textContent = adjustedPressure === null
+    ? `The adjusted reading is unavailable. ${reason('adjustedPressure')}`
+    : [...effect, `The reading covers ${period === 1 ? '' : `the ${period} days to `}${wholeDay(date)}.`, changed].join(' ');
 
-  /** @type {(name: ReadingName, format: (n: number) => string, note?: string) => [value: string, note: string]} */
-  const stat = (name, format, note = '') => {
-    const { value, date, unavailable } = now[name];
-    if (value === null || !date) return ['Unavailable', explain(unavailable)];
-    return [format(value), `${note}${date === newest ? '' : `${note && '. '}Ends on ${day(date)}`}`];
+  byId('provisional').hidden = !now.provisional.length;
+  byId('provisional').replaceChildren(
+    html('strong', {}, 'Provisional:'),
+    Math.min(earlierOpenInterest, earlierFunding, earlierAdjusted) === lookback
+      ? ` some of the ${lookback} earlier readings are provisional themselves.`
+      : ` open interest is compared with ${earlierOpenInterest} of ${lookback} earlier days, funding with ${earlierFunding}${adjustedPercentile === null ? '' : `, and the adjusted reading with ${earlierAdjusted}`}.`,
+  );
+
+  /** @type {(metric: MetricName, format: (n: number) => string, ...notes: (string | false)[]) => [value: string, note: string]} */
+  const stat = (metric, format, ...notes) => {
+    const value = now[metric];
+    return [value === null ? 'Unavailable' : format(value), [value === null && reason(metric), ...notes].filter(Boolean).join(' ')];
   };
-  const over = period === 1 ? 'on the latest day' : `over ${period} days`;
+  const [buys, sells] = [now.periodBuyUsd, now.periodSellUsd];
+  const [more, less] = [Math.max(buys ?? 0, sells ?? 0), Math.min(buys ?? 0, sells ?? 0)];
+  const most = openInterestWeight + fundingWeight;
   drawStats([
-    ['Open interest', ...stat('openInterestUsd', billions, openInterestBtc.value === null ? explain(openInterestBtc.unavailable) : `About ${btc(openInterestBtc.value)} at that day’s closing price`)],
-    [`Change in open interest ${over}`, ...stat('openInterestChangePct', percent, 'Compared in BTC, so a price move alone doesn’t count')],
-    [period === 1 ? 'Reported funding rate' : `Average reported funding ${over}`, ...stat('averageFundingPct', funding, now.fundingInterpretation.replace(/\.$/, ''))],
-    [`Taker buys ${over}`, ...stat('periodBuyUsd', billions)],
-    [`Taker sells ${over}`, ...stat('periodSellUsd', billions)],
+    ['Log imbalance, ln(buys ÷ sells)', ...stat('logImbalance', logarithm,
+      buys !== null && sells !== null && (more === less || !less
+        ? `Taker buys ${billions(buys)}, taker sells ${billions(sells)}.`
+        : `${buys > sells ? 'Buyers' : 'Sellers'} initiated ${decimal(100 * (more / less - 1))}% more, ${billions(more)} against ${billions(less)}.`))],
+    ['Growth in open interest', ...stat('openInterestChangePct', percent,
+      'Compared in BTC, so a price move alone doesn’t count.',
+      now.openInterestVolatilityPp !== null && `Its volatility is ${decimal(now.openInterestVolatilityPp)} pp, from ${earlierOpenInterest} of ${lookback} earlier days.`)],
+    [period === 1 ? 'Reported funding rate' : 'Average reported funding', ...stat('averageFundingPct', funding,
+      averageFundingPct.date === date && fundingInterpretation,
+      now.medianFundingPct !== null && `The median is ${funding(now.medianFundingPct)}, from ${earlierFunding} of ${lookback} earlier days.`)],
+    ['Multiplier', ...stat('multiplier', times,
+      now.multiplier !== null && `${signedDecimal(now.openInterestAdjustment ?? 0)} from open interest and ${signedDecimal(now.fundingAdjustment ?? 0)} from funding. It stays between ${1 - most} and ${1 + most}.`,
+      ...Object.values(fallbacks).map(explain))],
+    ['Historical percentile', ...stat('adjustedPercentile', nth,
+      adjustedPercentile !== null && `${mark(now, 'adjustedPercentile') ? 'Provisional, among' : 'Among'} ${earlierAdjusted} of ${lookback} earlier adjusted readings.`)],
     ['Latest complete day', lastCompleteDate ? day(lastCompleteDate) : 'None', 'In UTC, with values from all four sources'],
   ]);
+  byId('version').textContent = String(version);
 }
 
 function renderFeeds() {
-  const { dataset, expectedDate, feeds } = data;
+  const { dataset, expectedDate, lastCompleteDate, feeds } = data;
   const late = drawFeeds(data, feeds.map(({ feed, ...stored }) => ({ name: FEEDS[feed][0], url: DOCS + feed, covers: [FEEDS[feed][1]], ...stored })));
   const ends = late.map(({ name, lastDate }) => `${name} ${lastDate ? `until ${day(lastDate)}` : 'not available'}`);
-  byId('delayed').textContent = `Delayed or partial data. ${day(expectedDate)} should be complete by now, but it isn’t: ${ends.join(', ')}.`;
+  byId('delayed').textContent = `Delayed or partial data. ${day(expectedDate)} should be complete by now, but it isn’t: ${ends.join(', ')}.${
+    lastCompleteDate ? ` The gauge shows ${day(lastCompleteDate)}, the latest complete day.` : ''}`;
   byId('feeds-sub').textContent = dataset === 'real'
     ? 'Everything comes from CryptoQuant. The sources don’t cover the same contracts, so compare their directions rather than their sizes.'
     : 'These values are invented. The links describe the real sources.';
@@ -126,18 +141,24 @@ function renderRange() {
   const { period } = data;
   const observations = data.observations.slice(-selected('range'));
   for (const chart of charts) chart.update(data, observations);
+  /** @type {(metric: Observation['provisional'][number], format: (n: number) => string) => (o: Observation) => string} */
+  const marked = (metric, format) => (o) => `${cell(metric, format)(o)}${mark(o, metric) && ', provisional'}`;
   /** @type {[heading: string, cell: (o: Observation) => string][]} */
   const columns = [
     ['Day (UTC)', (o) => day(o.date)],
-    [`${period}-day imbalance`, cell('imbalancePct', percent)],
-    ['Change, percentage points', cell('imbalanceChangePp', signedDecimal)],
+    [`${period}-day adjusted pressure`, marked('adjustedPressure', logarithm)],
+    ['Change', cell('adjustedChange', logarithm)],
+    ['Percentile', marked('adjustedPercentile', (n) => String(Math.round(n)))],
+    ['Log imbalance', cell('logImbalance', logarithm)],
+    ['Multiplier', cell('multiplier', times)],
     ['Taker buys', cell('takerBuyUsd', dollars)],
     ['Taker sells', cell('takerSellUsd', dollars)],
     ['Open interest', cell('openInterestUsd', dollars)],
     ['Open interest, about', cell('openInterestBtc', btc)],
-    [`${period}-day change in open interest`, cell('openInterestChangePct', percent)],
+    [`${period}-day growth in open interest`, cell('openInterestChangePct', percent)],
     ['Funding rate', cell('fundingRatePct', exactFunding)],
     [`${period}-day average funding`, cell('averageFundingPct', exactFunding)],
+    ['Median funding before', cell('medianFundingPct', exactFunding)],
     ['BTC price', cell('closeUsd', dollars)],
     ['Coverage', coverage],
   ];
@@ -157,7 +178,7 @@ function render(next) {
   byId('synthetic').hidden = !isSynthetic;
 
   show('dashboard');
-  renderGauge(current, newest);
+  renderGauge(current);
   renderFeeds();
   renderRange();
 }

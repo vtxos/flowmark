@@ -4,8 +4,8 @@
 /** @typedef {import('../src/demand.ts').MetricName} MetricName */
 
 import {
-  btc, byId, cell, createChart, day, decimal, drawDial, drawStats, drawTable, explain, formatter, html, percent, selected, short, shortUsd,
-  show, signed, signedDecimal, start, wholeCoins,
+  btc, byId, cell, createChart, day, decimal, drawDial, drawStats, drawTable, explain, formatter, html, nth, percent, selected, short, shortUsd,
+  show, signed, signedDecimal, start, times, wholeCoins,
 } from './common.js';
 
 /** @type {Record<string, string>} */
@@ -21,8 +21,6 @@ const points = (n) => `${signedDecimal(n)} pp`;
 /** @param {number} n */
 const spread = (n) => `${decimal(n)} pp`;
 /** @param {number} n */
-const times = (n) => `×${decimal(n)}`;
-/** @param {number} n */
 const btcChange = (n) => `${signedCoins(n)} BTC`;
 
 /**
@@ -31,10 +29,6 @@ const btcChange = (n) => `${signedCoins(n)} BTC`;
  * @param {MetricName} metric
  */
 const reason = (o, metric) => explain(o.unavailable[metric]);
-
-const ordinals = new Intl.PluralRules('en-US', { type: 'ordinal' });
-/** @param {number} n */
-const nth = (n) => `${Math.round(n)}${{ one: 'st', two: 'nd', few: 'rd' }[/** @type {string} */ (ordinals.select(Math.round(n)))] ?? 'th'}`;
 
 /** How much history a figure has, if it has less than it should. @param {Observation} o @param {Observation['provisional'][number]} metric */
 const note = (o, metric) =>

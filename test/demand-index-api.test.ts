@@ -5,13 +5,13 @@ import { syntheticValues as syntheticFutures } from '../scripts/seed-futures.ts'
 import { parseHoldings, seedHoldings } from '../scripts/seed-holdings.ts';
 import { syntheticValues as syntheticTransactions } from '../scripts/seed-transactions.ts';
 import { PERIODS, type EtfDemand } from '../src/demand.ts';
-import { NAMES, type DemandIndex, type Periods } from '../src/demand-index.ts';
+import { NAMES, type DemandIndex, type Input, type Periods, type Reading } from '../src/demand-index.ts';
 import { demoIndex } from '../src/demand-index-demo.ts';
-import type { FuturesDemand } from '../src/futures.ts';
-import { saveFutures } from '../src/futures-feed.ts';
+import { pressureReadings, type FuturesDemand } from '../src/futures.ts';
+import { readFutures, saveFutures } from '../src/futures-feed.ts';
 import { saveHoldings } from '../src/holdings.ts';
-import { PERIODS as ONCHAIN_PERIODS, type TransactionalDemand } from '../src/transactions.ts';
-import { saveTransactions } from '../src/transactions-feed.ts';
+import { feeReadings, PERIODS as ONCHAIN_PERIODS, type TransactionalDemand } from '../src/transactions.ts';
+import { readTransactions, saveTransactions } from '../src/transactions-feed.ts';
 import { call, countRows, env } from './database.ts';
 
 /** A Wednesday, so the week that counts ended on Friday, December 18. */
@@ -51,27 +51,35 @@ test('the endpoint answers for all 27 combinations with the readings of the othe
   const futuresPage = await pageOf<FuturesDemand>('futures-demand', PERIODS);
   const onchainPage = await pageOf<TransactionalDemand>('transactional-demand', ONCHAIN_PERIODS);
   const on = <Day extends { date: string }>(page: { observations: Day[] } | undefined, date: string) => page!.observations.find((day) => day.date === date)!;
+  /** Every step to the adjusted reading is the page's own number, and so is what each was calibrated from. The two daily histories leave some steps out. */
+  const checkSteps = (input: Input, day: object, count: number) => {
+    const { unavailable, ...steps } = input.adjustment!;
+    assert.deepEqual([Object.keys(steps).length, unavailable], [count, {}], input.name);
+    for (const [step, value] of Object.entries(steps)) assert.deepEqual(value, day[step as keyof typeof day], step);
+  };
+  const [contracts, chain] = [(await readFutures(env.DB, 9_999)).days, (await readTransactions(env.DB, 9_999)).days];
+  const detailOn = <Day extends object>({ days, detail }: { days: readonly { date: string }[]; detail: (i: number) => Day }, date: string) => detail(days.findIndex((day) => day.date === date));
   for (const periods of ALL_PERIODS) {
     const answer = await getIndex(queryOf(periods));
-    assert.deepEqual([answer.dataMode, answer.methodologyVersion, answer.periods, answer.weekEnding, answer.previousWeekEnding, answer.newestWeek], ['real', 3, periods, '2026-12-18', '2026-12-11', null]);
+    assert.deepEqual([answer.dataMode, answer.methodologyVersion, answer.periods, answer.weekEnding, answer.previousWeekEnding, answer.newestWeek], ['real', 4, periods, '2026-12-18', '2026-12-11', null]);
     const [etf, taker, onchain] = answer.inputs;
     assert.deepEqual(answer.inputs.map((input) => [input.name, input.weight, input.sources]), [['etf', 1 / 3, ['Test balances']], ['futures', 1 / 3, ['Test futures']], ['onchain', 1 / 3, ['Test chain']]]);
-    // All readings and scores are the same numbers. For ETFs, that is the percentile of the adjusted rate, with every step to it.
-    const session = on(etfPage.get(periods.etf), etf.endDate);
+    // All readings, scores and marks are the same as on the pages.
+    const [session, day, block] = [on(etfPage.get(periods.etf), etf.endDate), on(futuresPage.get(periods.futures), taker.endDate), on(onchainPage.get(periods.onchain), onchain.endDate)];
     assert.deepEqual([etf.value, etf.score, etf.history], [session.demandRatePct, session.adjustedPercentile, { available: session.earlierAdjusted, full: 252 }]);
-    const { unavailable, ...steps } = etf.adjustment!;
-    assert.deepEqual([Object.keys(steps).length, unavailable], [7, {}]);
-    for (const [step, value] of Object.entries(steps)) assert.equal(value, session[step as keyof typeof steps], step);
-    assert.equal(etf.isProvisional, session.provisional.includes('adjustedPercentile'));
-    assert.deepEqual([taker.adjustment, onchain.adjustment], [null, null]);
-    const lastWeek = on(etfPage.get(periods.etf), '2026-12-11');
-    assert.equal(etf.previousScore, lastWeek.adjustedPercentile);
-    assert.equal(taker.value, on(futuresPage.get(periods.futures), taker.endDate).imbalancePct);
-    assert.deepEqual([onchain.value, onchain.score], Array(2).fill(on(onchainPage.get(periods.onchain), onchain.endDate).score));
-    assert.equal(onchain.previousScore, on(onchainPage.get(periods.onchain), '2026-12-11').score);
+    const [daySteps, blockSteps] = [detailOn(pressureReadings(contracts, periods.futures), taker.endDate), detailOn(feeReadings(chain, periods.onchain), onchain.endDate)];
+    assert.deepEqual([taker.value, taker.score, taker.history], [day.logImbalance, day.adjustedPercentile, { available: daySteps.earlierAdjusted, full: 365 }]);
+    assert.deepEqual([onchain.value, onchain.score, onchain.history], [block.feesPerBlock, block.score, { available: blockSteps.earlierAdjusted, full: 365 }]);
+    assert.deepEqual([etf.isProvisional, taker.isProvisional, onchain.isProvisional], [session.provisional, day.provisional, block.provisional].map((list) => list.some((name) => /percentile|score/i.test(name))));
+    checkSteps(etf, session, 7);
+    checkSteps(taker, { ...daySteps, ...day }, 12);
+    checkSteps(onchain, { ...blockSteps, ...block }, 14);
+    const lastWeek = '2026-12-11';
+    assert.deepEqual(answer.inputs.map((input) => input.previousScore), [on(etfPage.get(periods.etf), lastWeek).adjustedPercentile, on(futuresPage.get(periods.futures), lastWeek).adjustedPercentile, on(onchainPage.get(periods.onchain), lastWeek).score]);
     assert.ok(Math.abs(answer.score! - (etf.score! + taker.score! + onchain.score!) / 3) < 1e-9);
   }
-  assert.equal(await countRows('index_answers'), 27);
+  // Each input is worked out once for all combinations.
+  assert.equal(await countRows('index_inputs'), 9);
 });
 
 test('left out parameters mean 5D, 5D and 7D, and the answer names the periods it used', async () => {
@@ -102,40 +110,40 @@ test('every other parameter, value or method is refused', async () => {
     const response = await call('/api/v1/demand-index', method);
     assert.deepEqual([response.status, response.headers.get('Allow')], [405, 'GET']);
   }
-  assert.equal(await countRows('index_answers'), 0);
+  assert.equal(await countRows('index_inputs'), 0);
   // The older endpoints still ignore what they don't know and use the first of repeated values.
   assert.equal(((await answerOf('/api/v1/futures-demand?period=1&period=20&score=70')) as FuturesDemand).period, 1);
   assert.equal(((await answerOf('/api/v1/etf-demand?period=1&range=1Y')) as EtfDemand).period, 1);
 });
 
-test('a finished answer belongs to its three periods and is reused until an import, a new week or new code', async (t) => {
+test('what is worked out for an input is reused until its own data, the week or the code changes', async (t) => {
   const code = env.CF_VERSION_METADATA;
   t.after(() => void (env.CF_VERSION_METADATA = code));
   await loadReal();
-  const isReused = async (query = '') => ((await getIndex(query)) as unknown) === 'stored';
-  const mark = () => env.DB.prepare(`UPDATE index_answers SET body = '"stored"'`).run();
-  const changes: [string, () => unknown][] = [
-    ['an ETF import', () => saveHoldings(env.DB, [{ ...holdings.at(-1)!, source: 'Test balances', closingSats: 1 }])],
-    ['a futures import', () => (t.mock.timers.tick(1), saveFutures(env.DB, 'real', 'Test futures', futures.slice(-5)))],
-    ['an on-chain import', () => (t.mock.timers.tick(1), saveTransactions(env.DB, 'real', 'Test chain', transactions.slice(-5)))],
-    ['a new week', () => t.mock.timers.setTime(Date.parse('2026-12-26T00:00:00Z'))],
-    ['new code', () => (env.CF_VERSION_METADATA = { ...code, id: 'next-version' })],
-  ];
-  for (const [name, change] of changes) {
-    await getIndex();
-    await mark();
-    assert.deepEqual([await isReused(), await isReused('?etfPeriod=1'), await isReused('?futuresPeriod=1'), await isReused('?onchainPeriod=1')], [true, false, false, false], name);
+  /** Which inputs an answer works out again. What is stored already gets a mark. */
+  const renewedFor = async (query = '') => {
+    await env.DB.prepare(`UPDATE index_inputs SET body = replace(body, '"sources":["Test', '"sources":["Stored')`).run();
+    return (await getIndex(query)).inputs.filter(({ sources }) => !sources[0].startsWith('Stored')).map(({ name }) => name);
+  };
+  assert.deepEqual([await renewedFor(), await renewedFor()], [NAMES, []]);
+  assert.deepEqual([await renewedFor('?etfPeriod=1'), await renewedFor('?futuresPeriod=1'), await renewedFor('?onchainPeriod=1')], [['etf'], ['futures'], ['onchain']]);
+  assert.deepEqual(await renewedFor('?etfPeriod=1&futuresPeriod=1&onchainPeriod=1'), []);
+  for (const [name, change, renewed] of [
+    ['an ETF import', () => saveHoldings(env.DB, [{ ...holdings.at(-1)!, source: 'Test balances', closingSats: 1 }]), ['etf']],
+    ['a futures import', () => (t.mock.timers.tick(1), saveFutures(env.DB, 'real', 'Test futures', futures.slice(-5))), ['futures']],
+    ['an on-chain import', () => (t.mock.timers.tick(1), saveTransactions(env.DB, 'real', 'Test chain', transactions.slice(-5))), ['onchain']],
+    ['a new week', () => t.mock.timers.setTime(Date.parse('2026-12-26T00:00:00Z')), NAMES],
+    ['new code', () => (env.CF_VERSION_METADATA = { ...code, id: 'next-version' }), NAMES],
+    // The days up to the end of the week change nothing.
+    ['six more days', () => t.mock.timers.setTime(Date.parse('2027-01-01T23:59:59Z')), []],
+  ] as [string, () => unknown, string[]][]) {
     await change();
-    assert.equal(await isReused(), false, name);
+    assert.deepEqual([await renewedFor(), await renewedFor()], [renewed, []], name);
   }
-  assert.equal(await countRows('index_answers'), 4);
-  // The days up to the end of the week don't make a new answer.
-  await mark();
-  t.mock.timers.setTime(Date.parse('2027-01-01T23:59:59Z'));
-  assert.equal(await isReused(), true);
+  assert.equal(await countRows('index_inputs'), 6);
 
   const log = t.mock.method(console, 'error', () => {});
-  await env.DB.prepare(`CREATE TRIGGER full BEFORE INSERT ON index_answers BEGIN SELECT RAISE(ABORT, 'full'); END`).run();
+  await env.DB.prepare(`CREATE TRIGGER full BEFORE INSERT ON index_inputs BEGIN SELECT RAISE(ABORT, 'full'); END`).run();
   assert.deepEqual([(await getIndex('?futuresPeriod=20')).periods.futures, log.mock.callCount()], [20, 1]);
 });
 
@@ -162,12 +170,15 @@ test('checking a finished answer reads a few rows, however much data there is', 
     env.DB = db;
     const first = await answerOf(`/api/v1/${name}`);
     const checks: D1PreparedStatement[] = [];
-    // Working out the answer again would need more than this one statement.
-    env.DB = { prepare: (sql: string) => ({ bind: (...values: unknown[]) => (checks.push(db.prepare(sql).bind(...values)), checks[0]) }) } as unknown as D1Database;
+    // Working out the answer again would need more than this one statement. The index has one for each input.
+    env.DB = { prepare: (sql: string) => ({ bind: (...values: unknown[]) => checks[checks.push(db.prepare(sql).bind(...values)) - 1] }) } as unknown as D1Database;
     assert.deepEqual(await answerOf(`/api/v1/${name}`), first);
-    const { results, meta } = await checks[0].all();
-    assert.deepEqual([checks.length, results.length], [1, 1]);
-    assert.ok(meta.rows_read > 0 && meta.rows_read < 10, `${name} reads ${meta.rows_read} rows`);
+    assert.equal(checks.length, name === 'demand-index' ? 3 : 1);
+    for (const check of checks) {
+      const { results, meta } = await check.all();
+      assert.equal(results.length, 1);
+      assert.ok(meta.rows_read > 0 && meta.rows_read < 10, `${name} reads ${meta.rows_read} rows`);
+    }
   }
 });
 
@@ -205,7 +216,7 @@ test('without data there is no score and no example, and a database failure is a
   assert.deepEqual([empty.dataMode, empty.weekEnding, empty.score, empty.label, empty.change], ['real', '2026-12-18', null, null, null]);
   assert.deepEqual(empty.inputs.map(({ name, value, score, history }) => [name, value, score, history.available]), NAMES.map((name) => [name, null, null, 0]));
   t.mock.method(console, 'error', () => {});
-  await env.DB.prepare('DROP TABLE index_answers').run();
+  await env.DB.prepare('DROP TABLE index_inputs').run();
   const failed = await call('/api/v1/demand-index');
   assert.deepEqual([failed.status, await failed.json()], [500, { error: 'Bitcoin Demand Index data is unavailable' }]);
   assert.deepEqual(await Promise.all(['etf-demand', 'futures-demand', 'transactional-demand'].map(async (name) => (await call(`/api/v1/${name}`)).status)), [200, 200, 200]);
@@ -215,12 +226,23 @@ test('enough days are read for the oldest week that can be shown and the one bef
   // The last finished week ended on January 1, and the other two inputs already have six days more.
   t.mock.timers.setTime(Date.parse('2027-01-08T00:30:00Z'));
   await saveHoldings(env.DB, holdings.filter(({ date }) => date <= '2026-12-04').map((row) => ({ ...row, source: 'Test balances' })));
-  await saveFutures(env.DB, 'real', 'Test futures', [...syntheticFutures('2026-06-01'), ...syntheticFutures('2027-01-08')]); // One run has 420 days, and up to 426 are needed.
+  await saveFutures(env.DB, 'real', 'Test futures', syntheticFutures('2027-01-08'));
   await saveTransactions(env.DB, 'real', 'Test chain', syntheticTransactions('2027-01-08'));
+  const pageScores = async (name: string, periods: readonly number[], score: string) =>
+    new Map(await Promise.all(periods.map(async (period) => {
+      const { observations } = (await answerOf(`/api/v1/${name}?period=${period}&range=1Y`)) as { observations: Record<string, unknown>[] };
+      return [period, observations.find((day) => day.date === '2026-11-27')![score]] as const;
+    })));
+  const futuresScores = await pageScores('futures-demand', PERIODS, 'adjustedPercentile');
+  const onchainScores = await pageScores('transactional-demand', ONCHAIN_PERIODS, 'score');
   for (const periods of ALL_PERIODS) {
-    const { weekEnding, newestWeek, score, change } = await getIndex(queryOf(periods));
+    const { weekEnding, newestWeek, score, change, inputs } = await getIndex(queryOf(periods));
     assert.deepEqual([weekEnding, newestWeek!.weekEnding, typeof score, typeof change], ['2026-12-04', '2027-01-01', 'number', 'number'], queryOf(periods));
+    // The week before it is ranked as if all days had been read, as the pages read more of them.
+    assert.deepEqual(inputs.slice(1).map((input) => [input.isProvisional, input.previousScore]), [[false, futuresScores.get(periods.futures)], [false, onchainScores.get(periods.onchain)]]);
   }
+  const { results } = await env.DB.prepare(`SELECT body FROM index_inputs WHERE input != 'etf'`).all<{ body: string }>();
+  assert.deepEqual(results.map(({ body }) => (JSON.parse(body) as { weeks: Reading[] }).weeks[5].isProvisional), Array(6).fill(false));
 });
 
 test('new ETF balances complete the newest week, which the older one gives way to', async () => {

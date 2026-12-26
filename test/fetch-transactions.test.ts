@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { beforeEach, test, type TestContext } from 'node:test';
 import { seedHoldings } from '../scripts/seed-holdings.ts';
 import { syntheticValues } from '../scripts/seed-transactions.ts';
@@ -23,37 +24,33 @@ const CHAIN = calendarDays('2026-12-05', '2026-12-17').flatMap((date, d) =>
     const height = 1_000 + 20 * d + k;
     const mediantime = seconds(date) + Math.round(((k + 0.5) * DAY) / 20);
     return {
-      id: `block-${height}`, previousblockhash: `block-${height - 1}`, height, mediantime, timestamp: mediantime + 3_600, tx_count: 101 + height % 7,
-      extras: { totalFees: 1_000_000 + 7 * height, totalOutputAmt: 123_456_789_012 + height },
+      id: `block-${height}`, previousblockhash: `block-${height - 1}`, height, mediantime, timestamp: mediantime + 3_600,
+      extras: { totalFees: 1_000_000 + 7 * height },
     };
   }),
 );
-/** What the daily file says about a day. The transaction that pays the miner of each block is left out. */
+/** What the daily file says about a day. */
 const fileValues = (date: string) => {
   const blocks = CHAIN.filter((block) => dayOf(block.mediantime) === date);
-  const sum = (value: (block: (typeof CHAIN)[number]) => number) => blocks.reduce((all, block) => all + value(block), 0);
-  return {
-    feesSats: sum((b) => b.extras.totalFees), blocks: blocks.length,
-    transactions: sum((b) => b.tx_count - 1), transferredSats: sum((b) => b.extras.totalOutputAmt),
-  };
+  return { feesSats: blocks.reduce((sum, block) => sum + block.extras.totalFees, 0), blocks: blocks.length };
 };
 const btc = (sats: number) => (sats ? (sats / 1e8).toFixed(8) : '0E-8');
 /** The daily file. Its newest line has no blocks yet. */
-const file = (last: string, own: Record<string, Partial<Record<InputName, string>>> = {}) =>
+const file = (last: string, own: Record<string, Partial<Record<'feesSats' | 'blocks', string>>> = {}) =>
   [
-    'day,blocks_count,size,tx_count_total_sum,tx_fee_total_sum,tx_output_value_total_sum,mempool_tx',
+    'day,blocks_count,size,tx_fee_total_sum,mempool_tx',
     ...calendarDays('2026-12-05', last).map((date) => {
-      const { feesSats, blocks, transactions, transferredSats } = fileValues(date);
-      const cells = { blocks: String(blocks), transactions: String(transactions), feesSats: btc(feesSats), transferredSats: btc(transferredSats), ...own[date] };
-      return [date, cells.blocks, 7, cells.transactions, cells.feesSats, cells.transferredSats, 9].join();
+      const { feesSats, blocks } = fileValues(date);
+      const cells = { blocks: String(blocks), feesSats: btc(feesSats), ...own[date] };
+      return [date, cells.blocks, 7, cells.feesSats, 9].join();
     }),
-    `${dayOf(seconds(last) + DAY)},,,,,,9`, '',
+    `${dayOf(seconds(last) + DAY)},,,,9`, '',
   ].join('\r\n');
-/** One reading an hour, split by fee. A day's average is 60,000 plus a third of its day of the month. */
-const readings = (from: number, to: number) =>
+/** One reading an hour, split by fee level: counts, sizes and fees. A day's fees average 6,000,000 satoshis plus a third of its day of the month. */
+const readings = (from: number, to: number): [time: number, counts: number[], sizes: number[], fees: unknown[]][] =>
   Array.from({ length: Math.ceil((to - from) / 3_600) }, (_, h) => from + 3_600 * h + 5).filter((time) => time <= to).map((time) => {
     const extra = new Date(time * 1_000).getUTCDate() * Number(new Date(time * 1_000).getUTCHours() < 8);
-    return [time, [50_000, 0, 10_000 + extra], [1, 2, 3], [4, 5, 6]];
+    return [time, [700, 0, 30], [1, 2, 3], [5_000_000, 0, 1_000_000 + extra]];
   });
 const reply = (rows: unknown) => new Response(`call(${JSON.stringify(rows)});\n`);
 
@@ -87,7 +84,7 @@ const LAST = '2026-12-15';
 
 beforeEach((t) => at(t as TestContext, '2026-12-16T03:00:00Z'));
 
-test('takes finished days from the daily file, the newest one from its blocks, and pending counts from hourly readings', async (t) => {
+test('takes finished days from the daily file, the newest one from its blocks, and pending fees from hourly readings', async (t) => {
   const asked = mockSources(t);
   const saved = await run();
   assert.deepEqual(asked, [
@@ -98,15 +95,15 @@ test('takes finished days from the daily file, the newest one from its blocks, a
     `mempool.space/api/v1/mining/blocks/timestamp/${seconds('2026-12-16T03:00Z')}`,
     'mempool.space/api/v1/blocks/1221', 'mempool.space/api/v1/blocks/1206',
   ]);
-  for (const metric of ['feesSats', 'blocks', 'transactions', 'transferredSats'] as const) {
+  for (const metric of ['feesSats', 'blocks'] as const) {
     assert.deepEqual(await stored(metric), Object.fromEntries(calendarDays('2026-12-10', LAST).map((date) => [date, fileValues(date)[metric]])), metric);
   }
-  assert.deepEqual((await stored('pending'))[LAST], 60_005);
+  assert.deepEqual((await stored('pendingFeesSats'))[LAST], 6_000_005);
   const { results } = await env.DB.prepare(`SELECT provider, MIN(date) AS first, MAX(date) AS last, COUNT(*) AS n FROM transactions_daily WHERE dataset = 'real' AND coverage = 1 GROUP BY provider ORDER BY provider`).all();
   assert.deepEqual(results, [
-    { provider: 'Bitcoin Visuals', first: '2026-12-10', last: '2026-12-14', n: 20 },
+    { provider: 'Bitcoin Visuals', first: '2026-12-10', last: '2026-12-14', n: 10 },
     { provider: 'Johoe’s Mempool Statistics', first: '2026-12-10', last: LAST, n: 6 },
-    { provider: 'mempool.space', first: LAST, last: LAST, n: 4 },
+    { provider: 'mempool.space', first: LAST, last: LAST, n: 2 },
   ]);
   assert.equal(await env.DB.prepare('SELECT DISTINCT retrieved_at FROM transactions_daily').first('retrieved_at'), '2026-12-16T03:00:00.000Z');
   assert.equal(summariseTransactions(saved), 'Saved 6 on-chain days, 2026-12-10 to 2026-12-15.');
@@ -129,22 +126,21 @@ test('repeated imports add nothing, corrections replace old values, and nothing 
   mockSources(t);
   await run();
   await run();
-  assert.equal(await countRows('transactions_daily'), 30);
+  assert.equal(await countRows('transactions_daily'), 18);
   t.mock.restoreAll();
   // One corrected day, one that lost its values, and a shorter look back.
   mockSources(t, undefined, file('2026-12-14', { '2026-12-13': { feesSats: '1.25000000' }, '2026-12-14': { blocks: '' } }));
   await run(3);
-  assert.equal(await countRows('transactions_daily'), 30);
+  assert.equal(await countRows('transactions_daily'), 18);
   assert.deepEqual([(await stored('feesSats'))['2026-12-13'], (await stored('feesSats'))['2026-12-14']], [125_000_000, fileValues('2026-12-14').feesSats]);
 });
 
-test('zero fees, no transfers and an empty mempool are saved as zero', async (t) => {
-  const none = { feesSats: '0E-8', transferredSats: '0.00000000' };
-  mockSources(t, (source, address) => (source === 'johoe.jochen-hoenicke.de' ? reply(readings(Number(address.searchParams.get('s')), Number(address.searchParams.get('e'))).map(([time]) => [time, [0, 0], [0, 0], [0, 0]])) : undefined), file('2026-12-14', { '2026-12-14': none }));
+test('zero fees and an empty mempool are saved as zero', async (t) => {
+  mockSources(t, (source, address) => (source === 'johoe.jochen-hoenicke.de' ? reply(readings(Number(address.searchParams.get('s')), Number(address.searchParams.get('e'))).map(([time]) => [time, [0, 0], [0, 0], [0, 0]])) : undefined), file('2026-12-14', { '2026-12-14': { feesSats: '0E-8' } }));
   await run(2);
-  assert.deepEqual([(await stored('feesSats'))['2026-12-14'], (await stored('transferredSats'))['2026-12-14'], (await stored('pending'))[LAST]], [0, 0, 0]);
+  assert.deepEqual([(await stored('feesSats'))['2026-12-14'], (await stored('pendingFeesSats'))['2026-12-14'], (await stored('pendingFeesSats'))[LAST]], [0, 0, 0]);
   const { observations } = await getTransactions('?period=1');
-  assert.deepEqual([observations[0].expenditure, observations[0].volume, observations[0].congestion], [0, 0, 0]);
+  assert.deepEqual(observations.map((o) => [o.feesPerBlock, o.pendingFeesBtc, o.pendingBlocks, o.adjustedFeesPerBlock]), [[0, 0, null, 0], [fileValues(LAST).feesSats / 20e8, 0, 0, null]]);
 });
 
 test('a day needs 12 of its 24 readings, and one with fewer than 24 is marked as partial', async (t) => {
@@ -158,10 +154,8 @@ test('a day needs 12 of its 24 readings, and one with fewer than 24 is marked as
   assert.equal(summariseTransactions(await run(4)), 'Saved 4 on-chain days, 2026-12-12 to 2026-12-15. Incomplete: 2026-12-15.');
   const { observations, coverage, lastCompleteDate, current } = await getTransactions('?period=1');
   assert.deepEqual(observations.map((o) => [o.date, o.coverage]), [['2026-12-12', 1], ['2026-12-13', 23 / 24], ['2026-12-14', 0.5], [LAST, 1]]);
-  assert.deepEqual([observations[3].pending, observations[3].blocks, lastCompleteDate, current?.endDate], [null, 20, '2026-12-14', '2026-12-14']);
-  assert.deepEqual(coverage.map((c) => [c.input, c.days, c.partialDays, c.lastDate]), [
-    ['feesSats', 4, 0, LAST], ['blocks', 4, 0, LAST], ['transactions', 4, 0, LAST], ['transferredSats', 4, 0, LAST], ['pending', 3, 2, '2026-12-14'],
-  ]);
+  assert.deepEqual([observations[3].pendingFeesSats, observations[3].blocks, lastCompleteDate, current?.date], [null, 20, '2026-12-14', '2026-12-14']);
+  assert.deepEqual(coverage.map((c) => [c.input, c.days, c.partialDays, c.lastDate]), [['feesSats', 4, 0, LAST], ['blocks', 4, 0, LAST], ['pendingFeesSats', 3, 2, '2026-12-14']]);
 });
 
 test('a source that refuses or sends nonsense stays out, the others are saved, and the page says what is missing', async (t) => {
@@ -175,23 +169,23 @@ test('a source that refuses or sends nonsense stays out, the others are saved, a
     ['bitcoinvisuals.com', () => new Response(file('2026-12-14')), /HTTP 200$/], // The whole file, 4 MB in reality.
     ['bitcoinvisuals.com', () => new Response(page, { status: 206 }), /the file has other columns than expected$/],
     ['bitcoinvisuals.com', (_, range) => (range === 'bytes=-8000' ? new Response(page, { status: 206 }) : undefined), /no finished days$/],
-    ...([['blocks', '20.5'], ['transactions', '-3'], ['feesSats', '1.5'], ['feesSats', ''], ['transferredSats', '1e3'], ['transferredSats', '99999999999.00000000']] as const).map(([metric, cell]): (typeof cases)[number] => [
+    ...([['blocks', '20.5'], ['blocks', '-3'], ['feesSats', '1.5'], ['feesSats', ''], ['feesSats', '-1.00000000'], ['feesSats', '1e3'], ['feesSats', '99999999999.00000000']] as const).map(([metric, cell]): (typeof cases)[number] => [
       'bitcoinvisuals.com', (_, range) => new Response(file('2026-12-14', range === 'bytes=-8000' ? { '2026-12-13': { [metric]: cell } } : {}), { status: 206 }), new RegExp(`invalid ${metric} for 2026-12-13$`),
     ]),
     ['johoe.jochen-hoenicke.de', () => new Response('', { status: 503 }), /HTTP 503$/],
     ['johoe.jochen-hoenicke.de', () => new Response('call([[1765324805,[50000,'), /JSON/],
     ['johoe.jochen-hoenicke.de', () => reply([]), /no finished days$/],
-    ...[[-1], [50_000, null], [50_000, '10000']].map((counts): (typeof cases)[number] => [
-      'johoe.jochen-hoenicke.de', (address) => reply(readings(Number(address.searchParams.get('s')), Number(address.searchParams.get('e'))).map(([time]) => [time, counts, [], []])), /invalid pending for 2026-12-10$/,
+    // The last two say that something waits, but no fees. That is no empty mempool.
+    ...[[-1], [50_000, -1], [50_000, null], [50_000, '10000'], [0.5], [0, 0], []].map((fees): (typeof cases)[number] => [
+      'johoe.jochen-hoenicke.de', (address) => reply(readings(Number(address.searchParams.get('s')), Number(address.searchParams.get('e'))).map(([time, counts, sizes]) => [time, counts, sizes, fees])), /invalid pendingFeesSats for 2026-12-10$/,
     ]),
+    ['johoe.jochen-hoenicke.de', (address) => reply(readings(Number(address.searchParams.get('s')), Number(address.searchParams.get('e'))).map(([time, counts, sizes]) => [time, counts, sizes])), /undefined/], // Without the list of fees.
     ['mempool.space', () => new Response('Too Many Requests', { status: 429 }), /HTTP 429$/],
     ['mempool.space', (address) => (address.pathname.includes('/timestamp/') ? undefined : Response.json([])), /no blocks from 1221 down$/],
     ['mempool.space', chain((b) => ({ id: b.height === 1_210 ? 'stale' : b.id })), /the blocks around 1221 don’t follow each other$/],
     ['mempool.space', chain((b) => ({ mediantime: b.mediantime - 7_200 })), /2026-12-15 isn’t final yet$/],
     // One block without an amount must not pass as zero.
-    ...([['transactions', { tx_count: null }], ['feesSats', { extras: { totalFees: null, totalOutputAmt: 1 } }], ['transferredSats', { extras: { totalFees: 1, totalOutputAmt: null } }]] as const).map(([metric, change]): (typeof cases)[number] => [
-      'mempool.space', chain(({ height }) => (height === 1_210 ? change : {})), new RegExp(`invalid ${metric} for 2026-12-15$`),
-    ]),
+    ...[null, -1].map((totalFees): (typeof cases)[number] => ['mempool.space', chain(({ height }) => (height === 1_210 ? { extras: { totalFees } } : {})), /invalid feesSats for 2026-12-15$/]),
   ];
   const provider = { 'bitcoinvisuals.com': 'Bitcoin Visuals', 'johoe.jochen-hoenicke.de': 'Johoe’s Mempool Statistics', 'mempool.space': 'mempool.space' };
   for (const [source, answer, expected] of cases) {
@@ -203,14 +197,14 @@ test('a source that refuses or sends nonsense stays out, the others are saved, a
     });
     t.mock.restoreAll();
     const { lastCompleteDate, current, coverage } = await getTransactions('?period=1');
-    const pending = coverage.find((c) => c.input === 'pending')!;
+    const pending = coverage.find((c) => c.input === 'pendingFeesSats')!;
     if (source === 'mempool.space') assert.deepEqual([lastCompleteDate, coverage[0].lastDate, pending.lastDate], ['2026-12-14', '2026-12-14', LAST]);
     // Without the daily file, the newest three days still come from their blocks.
     if (source === 'bitcoinvisuals.com') assert.deepEqual([lastCompleteDate, coverage[0].firstDate, coverage[0].providers], [LAST, '2026-12-13', ['mempool.space']]);
     if (source === 'johoe.jochen-hoenicke.de') {
-      assert.deepEqual([lastCompleteDate, current?.endDate, pending], [null, LAST, { input: 'pending', providers: [], firstDate: null, lastDate: null, days: 0, partialDays: 0, retrievedAt: null }]);
-      assert.deepEqual(current?.components.map((c) => c.value !== null), [true, true, false, true]);
-      assert.equal(current?.components[2].unavailable.value?.detail, 'No pending transaction data for 2026-12-15.');
+      assert.deepEqual([lastCompleteDate, current?.date, pending], [null, LAST, { input: 'pendingFeesSats', providers: [], firstDate: null, lastDate: null, days: 0, partialDays: 0, retrievedAt: null }]);
+      assert.deepEqual([typeof current?.feesPerBlock, current?.pendingFeesBtc, current?.adjustedFeesPerBlock], ['number', null, null]);
+      assert.equal(current?.unavailable.adjustedFeesPerBlock?.detail, 'No pending fee data for 2026-12-15.');
     }
   }
 });
@@ -234,13 +228,13 @@ test('tries again after a busy server and after half a reply', async (t) => {
     return count === 1 ? new Response('', { status: 429 }) : count === 2 ? new Response('call([[17', { status: 200 }) : undefined;
   });
   await run();
-  assert.equal(await countRows('transactions_daily'), 30);
+  assert.equal(await countRows('transactions_daily'), 18);
 });
 
 test('a night takes fewer than 50 requests, even without the daily file', async (t) => {
   // As many blocks as in reality, in place of the short chain.
   const height = (time: number) => Math.floor(time / 600);
-  const block = (n: number) => ({ id: `b${n}`, previousblockhash: `b${n - 1}`, mediantime: n * 600, tx_count: 2, extras: { totalFees: 1, totalOutputAmt: 1 } });
+  const block = (n: number) => ({ id: `b${n}`, previousblockhash: `b${n - 1}`, mediantime: n * 600, extras: { totalFees: 1 } });
   const blocks = (source: Source, address: URL) => {
     if (source !== 'mempool.space') return;
     const number = Number(address.pathname.split('/').at(-1));
@@ -257,12 +251,39 @@ test('a night takes fewer than 50 requests, even without the daily file', async 
 test('the table refuses values that can’t be right, and keeps what it has', async () => {
   const save = (metric: InputName, value: unknown, coverage = 1) => saveTransactions(env.DB, 'real', 'Test', [{ date: LAST, metric, value: value as number, coverage }]);
   await save('blocks', 144);
-  for (const [metric, value, coverage] of [['blocks', 144.5], ['feesSats', 0.5], ['transferredSats', -1], ['pending', -0.5], ['pending', 'many'], ['blocks', null], ['size', 1], ['pending', 1, 0], ['pending', 1, 1.5]] as [InputName, unknown, number?][]) {
+  for (const [metric, value, coverage] of [['blocks', 144.5], ['feesSats', 0.5], ['feesSats', -1], ['pendingFeesSats', -0.5], ['pendingFeesSats', 'many'], ['blocks', null], ['size', 1], ['pendingFeesSats', 1, 0], ['pendingFeesSats', 1, 1.5]] as [InputName, unknown, number?][]) {
     await assert.rejects(save(metric, value, coverage), /constraint failed/, `${metric} ${value} ${coverage}`);
   }
-  await save('pending', 1_234.5);
-  await save('transferredSats', 6_736_750_100_000_001);
-  assert.deepEqual([await stored('blocks'), await stored('pending'), await stored('transferredSats')], [{ [LAST]: 144 }, { [LAST]: 1_234.5 }, { [LAST]: 6_736_750_100_000_001 }]);
+  await save('pendingFeesSats', 1_234.5);
+  await save('feesSats', 6_736_750_100_000_001);
+  assert.deepEqual([await stored('blocks'), await stored('pendingFeesSats'), await stored('feesSats')], [{ [LAST]: 144 }, { [LAST]: 1_234.5 }, { [LAST]: 6_736_750_100_000_001 }]);
+});
+
+test('the table took in pending fees without losing a saved day or a finished answer, and the older values stay out of the page', async () => {
+  const db = new DatabaseSync(':memory:');
+  const run = (files: string[]) => files.forEach((name) => db.exec(readFileSync(`migrations/${name}`, 'utf8')));
+  const files = readdirSync('migrations').sort();
+  const at = files.findIndex((name) => name.startsWith('0010'));
+  run(files.slice(0, at));
+  const older = `('real', '2026-12-14', 'blocks', 144, 1, 'A', 'x'), ('real', '2026-12-14', 'pending', 50000.5, 0.5, 'B', 'y'), ('real', '2026-12-14', 'transactions', 400000, 1, 'A', 'x'),
+    ('real', '2026-12-14', 'transferredSats', 6736750100000001, 1, 'A', 'x'), ('synthetic', '2026-12-15', 'feesSats', 5, 1, 'C', 'z')`;
+  db.exec(`INSERT INTO transactions_daily VALUES ${older}`);
+  const read = () => [db.prepare('SELECT *, typeof(value) AS type FROM transactions_daily').all(), db.prepare('SELECT * FROM data_changes').all()];
+  const before = read();
+  assert.equal(before[0].length, 5);
+  run(files.slice(at));
+  assert.deepEqual(read(), before);
+  // The triggers still count: one row added, two changed, five deleted.
+  db.exec(`INSERT INTO transactions_daily VALUES ('real', '2026-12-14', 'pendingFeesSats', 7.5, 1, 'B', 'y')`);
+  db.exec(`UPDATE transactions_daily SET provider = 'D' WHERE metric LIKE 'pending%'`);
+  db.exec(`DELETE FROM transactions_daily WHERE dataset = 'real'`);
+  assert.equal(db.prepare(`SELECT count FROM data_changes WHERE table_name = 'transactions_daily'`).get()!.count, 5 + 1 + 2 + 5);
+  db.close();
+
+  await env.DB.prepare(`INSERT INTO transactions_daily VALUES ${older}`).run();
+  const { observations, coverage } = await getTransactions('?period=1');
+  assert.deepEqual(observations.map((o) => [o.date, o.blocks, o.pendingFeesSats, o.coverage]), [['2026-12-14', 144, null, 1]]);
+  assert.deepEqual(coverage.map((c) => [c.input, c.days]), [['feesSats', 0], ['blocks', 1], ['pendingFeesSats', 0]]);
 });
 
 test('real and synthetic days are stored apart and never shown together', async (t) => {
@@ -270,18 +291,18 @@ test('real and synthetic days are stored apart and never shown together', async 
   assert.deepEqual(synthetic, syntheticValues('2026-12-16'));
   await saveTransactions(env.DB, 'synthetic', 'Synthetic demo', synthetic);
   await saveTransactions(env.DB, 'synthetic', 'Synthetic demo', synthetic);
-  assert.equal(await countRows('transactions_daily'), 800 * 5);
+  assert.equal(await countRows('transactions_daily'), 1_200 * 3);
   const demo = await getTransactions('?range=1Y&period=30');
   assert.deepEqual([demo.dataset, demo.lastCompleteDate, demo.coverage[0].providers], ['synthetic', LAST, ['Synthetic demo']]);
-  assert.ok(demo.observations.length === 365 && demo.observations.every((o) => !Object.keys(o.unavailable).length));
+  assert.ok(demo.observations.length === 365 && demo.observations.every((o) => !Object.keys(o.unavailable).length && !o.provisional.length));
 
   mockSources(t);
   await run();
   const real = await getTransactions('?period=1');
   assert.deepEqual([real.dataset, real.observations.map((o) => o.date)], ['real', calendarDays('2026-12-10', LAST)]);
-  // Six real days are too few for the index, and the invented ones don't help out.
-  assert.deepEqual([real.current?.score, real.current?.unavailable.score?.detail], [null, 'Needs 366 days, and only 6 are available up to this day.']);
-  assert.deepEqual(real.current?.components.map((c) => c.value !== null), [true, true, true, true]);
+  // Six real days are too few for a score, and the invented ones don't help out.
+  assert.deepEqual([real.current?.score, real.current?.unavailable.score?.detail], [null, 'Needs at least 292 of the 365 earlier values of pending fees, and only 5 are available.']);
+  assert.ok([real.current?.feesPerBlock, real.current?.pendingFeesBtc, real.current?.pendingBlocks, real.current?.feeMomentum].every((value) => typeof value === 'number'));
   assert.deepEqual(await stored('blocks', 'synthetic'), Object.fromEntries(synthetic.filter((v) => v.metric === 'blocks').map((v) => [v.date, v.value])));
 });
 
@@ -294,7 +315,7 @@ test('the endpoint returns the chosen range, with every day ranked as if all of 
     for (const [range, count] of Object.entries(RANGES)) {
       const { coverage, ...body } = await getTransactions(`?period=${period}&range=${range}`);
       assert.deepEqual(body, { period, range, dataset: 'synthetic', method: METHOD, expectedDate: '2026-12-14', ...rest, observations: observations.slice(-count) });
-      assert.deepEqual(coverage.map((c) => [c.firstDate, c.lastDate, c.days, c.partialDays, c.retrievedAt]), Array(5).fill(['2024-10-07', LAST, 800, 0, '2026-12-16T03:00:00.000Z']));
+      assert.deepEqual(coverage.map((c) => [c.firstDate, c.lastDate, c.days, c.partialDays, c.retrievedAt]), Array(3).fill(['2023-09-03', LAST, 1_200, 0, '2026-12-16T03:00:00.000Z']));
     }
   }
   assert.deepEqual(await getTransactions(), await getTransactions('?period=7&range=3M'));
@@ -324,8 +345,8 @@ test('a finished answer is reused until an import, a new day or new code', async
 
 test('without data the endpoint returns nothing to show', async () => {
   const { coverage, ...rest } = await getTransactions();
-  assert.deepEqual(rest, { period: 7, range: '3M', dataset: null, method: METHOD, expectedDate: '2026-12-14', lastCompleteDate: null, current: null, previous: null, observations: [] });
-  assert.ok(coverage.length === 5 && coverage.every((c) => c.days === 0));
+  assert.deepEqual(rest, { period: 7, range: '3M', dataset: null, method: METHOD, expectedDate: '2026-12-14', lastCompleteDate: null, current: null, observations: [] });
+  assert.ok(coverage.length === 3 && coverage.every((c) => c.days === 0));
 });
 
 test('invalid parameters, other methods and database failures return JSON errors', async (t) => {

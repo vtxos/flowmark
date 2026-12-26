@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Bitcoin perpetual futures · Flowmark</title>
-  <meta name="description" content="Whether traders buy or sell Bitcoin perpetual futures more aggressively, how open interest changes, and which side pays funding.">
+  <meta name="description" content="Whether buyers or sellers initiate more volume in Bitcoin perpetual futures, and how open interest and funding strengthen or weaken that reading.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7'/%3E%3Cpath d='M6 21a10 10 0 0 1 20 0' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Ccircle cx='16' cy='21' r='2.5' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="preload" href="/fonts/space-mono-700.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
@@ -45,7 +45,8 @@
 
       <section class="card hero" aria-labelledby="title">
         <div class="gauge">
-          <h1 id="title">Bitcoin perpetual futures</h1>
+          <h1 id="title">Adjusted futures pressure</h1>
+          <p>Do buyers or sellers initiate more volume in Bitcoin perpetual futures, strengthened or weakened by open interest and funding?</p>
           <div class="control">
             <span id="period-label">Gauge period</span>
             <div class="segments" id="period" role="radiogroup" aria-labelledby="period-label">
@@ -68,16 +69,17 @@
               <path class="centre" d="M160 21V47" />
               <path class="marks" id="gauge-major" d="M11 164A149 149 0 0 1 309 164" pathLength="180" />
               <path class="pointer" id="gauge-pointer" d="M160 19L166 60H154Z" />
-              <text x="160" y="7">0%</text>
+              <text x="160" y="7">0</text>
               <text id="gauge-low" x="30" y="183"></text>
               <text id="gauge-high" x="290" y="183"></text>
-              <text x="160" y="183">Taker imbalance</text>
+              <text x="160" y="183">Log units</text>
               <text class="value" id="gauge-value" x="160" y="156"></text>
             </svg>
             <p class="ends"><span>Selling pressure</span><span>Buying pressure</span></p>
           </div>
-          <h2 class="reading"><span id="verdict"></span></h2>
+          <h2 id="verdict"></h2>
           <p id="sentence"></p>
+          <p id="provisional" hidden></p>
         </div>
         <dl class="stats" id="stats"></dl>
       </section>
@@ -98,10 +100,15 @@
 
       <section class="card prose" aria-labelledby="about-title">
         <h2 id="about-title">How to read this page</h2>
-        <p>The gauge compares buyers and sellers who trade right away at the best available price, known as takers. It shows their buys minus their sells as a percentage of both, in dollars, added up over the chosen days. At 0% both are equal.</p>
-        <p>Open interest is the value of the contracts that are still open. Its change compares amounts in BTC, converted at each day’s closing price, because the dollar value also moves with the price. The BTC amount is an estimate, as some contracts are settled in dollars and others in BTC.</p>
-        <p>Funding is a payment between the two sides that keeps the price of a contract close to the market price. When it is positive, longs pay shorts. When it is negative, shorts pay longs. The rates are shown as CryptoQuant reports them. It doesn’t say which interval a day’s rate covers.</p>
-        <p>Every contract has a long and a short side, and hedging, arbitrage and closing a position move these numbers too. They describe speculative positioning. They aren’t purchases of bitcoin, and they can’t show why anyone trades.</p>
+        <p>The gauge starts with takers, the traders who buy or sell right away at the best available price. It adds up their buys and their sells in dollars over the chosen days, and takes the natural logarithm of buys divided by sells. At 0 both are equal. A value of +0.01 means about 1% more buying than selling, and −0.01 about 1% more selling.</p>
+        <p>Two adjustments strengthen or weaken that value. Together they multiply it by a number between 0.5 and 1.5:</p>
+        <ul>
+          <li><strong>Open interest, up to 0.30.</strong> The value of the contracts that are still open. Growth strengthens the reading in either direction, and a decline weakens it. The amounts are compared in BTC, converted at each day’s closing price, because the dollar value also moves with the price. That is an estimate, as some contracts are settled in dollars and others in BTC.</li>
+          <li><strong>Funding, up to 0.20.</strong> A payment between the two sides that keeps the price of a contract close to the market price. When it is positive, longs pay shorts, and when it is negative, shorts pay longs. Above its usual level it strengthens buying and weakens selling, and below it the reverse. The usual level is the median of the 365 days before, so positive funding can still be below it. The rates are shown as CryptoQuant reports them. It doesn’t say which interval a day’s rate covers.</li>
+        </ul>
+        <p>How much each of them counts depends on how widely it varied over the 365 days before. The limits are modelling choices, not proven predictions, and they can’t turn buying into selling. This is version <span id="version"></span> of the method.</p>
+        <p>The percentile ranks the adjusted reading against those of the 365 days before it, whose periods overlap. Each of them only uses what was known at the time. Open interest and funding need at least 30 of their 365 days, and the percentile at least 292. While any of them are missing, the figures are provisional. The Bitcoin Demand Index uses this percentile.</p>
+        <p>Every contract has a long and a short side, and a trade can also close a position or hedge something else. So the gauge can’t identify new longs or fresh capital, and it doesn’t predict the price. It describes speculative positioning, not purchases of bitcoin.</p>
         <p>A day runs from midnight to midnight UTC and counts once it is over, weekends included.</p>
       </section>
 

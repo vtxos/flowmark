@@ -1,14 +1,14 @@
 import { calendarDays, tradingSessions } from './calendar.ts';
-import { demandReadings, interpret, LOOKBACK, plain, type MetricName, type Observation, type Period as MarketPeriod, type SessionRow } from './demand.ts';
-import { takerFlows, type FuturesDay } from './futures.ts';
-import { combine, fill, leastOf, rankAmong, unknown, type Metric, type Reason } from './series.ts';
-import { analyseTransactions, labelOf as pressureOf, METHOD, type Period as OnchainPeriod, type TransactionsDay } from './transactions.ts';
+import { demandReadings, interpret, LOOKBACK, plain, type Observation as EtfSession, type Period as MarketPeriod, type SessionRow } from './demand.ts';
+import { pressureReadings, type DetailedObservation as FuturesObservation, type FuturesDay } from './futures.ts';
+import { combine, fill, leastOf, LOOKBACK_DAYS, unknown, type Metric, type Reason } from './series.ts';
+import { feeReadings, labelOf as strengthOf, type DetailedObservation as OnchainObservation, type Period as OnchainPeriod, type TransactionsDay } from './transactions.ts';
 
 /**
  * The version of the method: which scores count, how much, what each is ranked against, and the labels. Raise it with
  * each change, also with one to a calculation that gives a score.
  */
-export const VERSION = 3;
+export const VERSION = 4;
 
 /** The period of each input, in trading sessions for ETFs and in completed UTC days for the others. */
 export interface Periods {
@@ -18,22 +18,28 @@ export interface Periods {
 }
 export type InputName = keyof Periods;
 
-/** Earlier imbalances that each one is ranked against, as far as they exist. */
-const FUTURES_LOOKBACK = 365;
-
-/** `full` is how many earlier values a score is ranked against, and `least` how many of them must exist. */
-const INPUTS = {
+interface InputSettings {
+  title: string;
+  data: string;
+  unit: string;
+  per: string;
+  calendar: (first: string, last: string) => string[];
+  /** How many earlier readings a score is ranked against. 80% of them must exist. */
+  full: number;
+  describe(value: number, score: number | null): string | null;
+}
+const INPUTS: Record<InputName, InputSettings> = {
   etf: {
-    title: 'ETF', data: 'ETF balances', unit: 'percent of opening BTC holdings', per: 'sessions', calendar: tradingSessions, full: LOOKBACK, least: leastOf(LOOKBACK),
-    describe: (rate: number) => interpret(rate, null),
+    title: 'ETF', data: 'ETF balances', unit: 'percent of opening BTC holdings', per: 'sessions', calendar: tradingSessions, full: LOOKBACK,
+    describe: (rate) => interpret(rate, null),
   },
   futures: {
-    title: 'Futures', data: 'taker volumes', unit: 'percent of taker volume', per: 'days', calendar: calendarDays, full: FUTURES_LOOKBACK, least: leastOf(FUTURES_LOOKBACK),
-    describe: (imbalance: number) => (imbalance > 0 ? 'Buying pressure' : imbalance < 0 ? 'Selling pressure' : 'Balanced'),
+    title: 'Futures', data: 'futures data', unit: 'natural logarithm of taker buys divided by taker sells', per: 'days', calendar: calendarDays, full: LOOKBACK_DAYS,
+    describe: (imbalance) => (imbalance > 0 ? 'Buying pressure' : imbalance < 0 ? 'Selling pressure' : 'Balanced'),
   },
   onchain: {
-    title: 'On-chain', data: 'on-chain data', unit: 'index points', per: 'days', calendar: calendarDays, full: METHOD.referenceDays, least: METHOD.referenceDays,
-    describe: pressureOf,
+    title: 'On-chain', data: 'on-chain data', unit: 'BTC of fees per block', per: 'days', calendar: calendarDays, full: LOOKBACK_DAYS,
+    describe: (_, score) => (score === null ? null : strengthOf(score)),
   },
 };
 export const NAMES = Object.keys(INPUTS) as InputName[];
@@ -51,9 +57,23 @@ export function latestFriday(now: number): string {
   return shift(yesterday.toISOString().slice(0, 10), -((yesterday.getUTCDay() + 2) % 7));
 }
 
-const STEPS = ['previousDemandRatePct', 'momentumPp', 'volatilityPp', 'multiplier', 'adjustedRatePct'] as const satisfies MetricName[];
-/** How momentum turns the change in ETF holdings into the rate that is ranked, with the names of the ETF endpoint. */
-export type Adjustment = Pick<Observation, (typeof STEPS)[number] | 'earlierMomentum' | 'fallback' | 'unavailable'>;
+const STEPS = {
+  etf: ['previousDemandRatePct', 'momentumPp', 'volatilityPp', 'multiplier', 'adjustedRatePct'],
+  futures: [
+    'openInterestChangePct', 'openInterestVolatilityPp', 'openInterestAdjustment', 'averageFundingPct', 'medianFundingPct', 'fundingVolatilityPp',
+    'fundingAdjustment', 'multiplier', 'adjustedPressure',
+  ],
+  onchain: [
+    'pendingFeesBtc', 'pendingBlocks', 'medianPendingBlocks', 'pendingVolatility', 'pendingAdjustment', 'feeMomentum', 'momentumVolatility',
+    'momentumAdjustment', 'multiplier', 'adjustedFeesPerBlock',
+  ],
+} as const;
+/** Every step from the value of each input to the reading that is ranked, with the names of the input's own endpoint. */
+export interface Adjustments {
+  etf: Pick<EtfSession, (typeof STEPS.etf)[number] | 'earlierMomentum' | 'fallback' | 'unavailable'>;
+  futures: Pick<FuturesObservation, (typeof STEPS.futures)[number] | 'earlierOpenInterest' | 'earlierFunding' | 'fallbacks' | 'unavailable'>;
+  onchain: Pick<OnchainObservation, (typeof STEPS.onchain)[number] | 'earlierPending' | 'earlierPendingAboveZero' | 'earlierMomentum' | 'fallbacks' | 'unavailable'>;
+}
 
 /** One input at the end of one week. */
 export interface Reading {
@@ -66,8 +86,8 @@ export interface Reading {
   isProvisional: boolean;
   sources: string[];
   value: Metric;
-  /** Null for the inputs that are ranked by their value itself. */
-  adjustment: Adjustment | null;
+  /** Null if there is no such session or day. */
+  adjustment: Adjustments[InputName] | null;
   score: Metric;
 }
 export type Week = Record<InputName, Reading>;
@@ -81,8 +101,7 @@ export function windowOf(name: InputName, period: number, friday: string) {
 
 const PARTS = ['value', 'score', 'previousScore', 'pointsChange'] as const;
 type Part = (typeof PARTS)[number];
-export type Input = Pick<Reading, 'startDate' | 'endDate' | 'history' | 'isProvisional' | 'sources' | 'adjustment'> & {
-  name: InputName;
+export type Input = { [Name in InputName]: { name: Name; adjustment: Adjustments[Name] | null } }[InputName] & Pick<Reading, 'startDate' | 'endDate' | 'history' | 'isProvisional' | 'sources'> & {
   weight: number;
   /** What the value is measured in. Its sign is kept, because even a high score can stand for withdrawals or selling. */
   unit: string;
@@ -145,8 +164,8 @@ export function compose(periods: Periods, weekEnding: string, now: Week, before:
       const [own, earlier] = [checked(now[name].score), checked(before[name].score)];
       const parts = { value, score: own, previousScore: earlier, pointsChange: combine(own, earlier, (a, b) => (a - b) / NAMES.length) };
       const { unit, describe } = INPUTS[name];
-      const interpretation = typeof value === 'number' ? describe(value) : null;
-      return fill({ name, weight: 1 / NAMES.length, unit, startDate, endDate, interpretation, history, isProvisional, sources, adjustment }, PARTS, (part) => parts[part]);
+      const interpretation = typeof value === 'number' ? describe(value, typeof own === 'number' ? own : null) : null;
+      return fill({ name, weight: 1 / NAMES.length, unit, startDate, endDate, interpretation, history, isProvisional, sources, adjustment }, PARTS, (part) => parts[part]) as Input;
     }),
   };
 }
@@ -172,69 +191,82 @@ interface Series {
   /** The newest stored date. */
   last: string | undefined;
   indexOf(date: string): number;
-  value(i: number): Metric | undefined;
-  /** How many of the earlier values that a full history has exist. */
+  /** How many of the earlier readings that a full history has exist. */
   available(i: number): number;
-  /** Only asked for when there is a value and enough earlier ones. */
-  score(i: number): Metric;
-  /** Only the ETFs have these two. The first tells whether a score is ranked against values with a short history. */
-  isProvisional?(i: number): boolean;
-  adjustment?(i: number): Adjustment | null;
+  /** What the input's own page shows there, unless nothing is stored that far back. */
+  at(i: number): Pick<Reading, 'value' | 'adjustment' | 'score' | 'isProvisional'> | undefined;
 }
 
-/** The change in holdings is the value, but its score is the rank of what momentum makes of it, as on the ETF page. */
 function etfSeries(rows: readonly SessionRow[], period: MarketPeriod): Series {
   const { closes, earlierAdjusted, session } = demandReadings(rows, period);
   return {
     last: closes.at(-1)?.date,
     indexOf: (date) => closes.findIndex((close) => close.date === date),
-    value: (i) => closes[i] && plain(session(i).metrics.demandRatePct),
     available: earlierAdjusted.count,
-    score: (i) => plain(session(i).metrics.adjustedPercentile),
-    isProvisional: (i) => session(i).provisional.includes('adjustedPercentile'),
-    adjustment(i) {
-      if (!closes[i]) return null;
-      const { metrics, earlierMomentum, fallback } = session(i);
-      return fill({ earlierMomentum, fallback }, STEPS, (step) => plain(metrics[step]));
+    at(i) {
+      if (!closes[i]) return undefined;
+      const { metrics, earlierMomentum, provisional, fallback } = session(i);
+      return {
+        value: plain(metrics.demandRatePct),
+        adjustment: fill({ earlierMomentum, fallback }, STEPS.etf, (step) => plain(metrics[step])),
+        score: plain(metrics.adjustedPercentile),
+        isProvisional: provisional.includes('adjustedPercentile'),
+      };
     },
   };
 }
 
 /** Where a UTC day is, counted from the first stored one. */
-const daily = (rows: readonly { date: string }[]): Pick<Series, 'last' | 'indexOf'> => ({
-  last: rows.at(-1)?.date,
-  indexOf: (date) => (Date.parse(date) - Date.parse(rows[0].date)) / DAY,
+const daily = (days: readonly { date: string }[]): Pick<Series, 'last' | 'indexOf'> => ({
+  last: days.at(-1)?.date,
+  indexOf: (date) => (Date.parse(date) - Date.parse(days[0].date)) / DAY,
 });
-/** The `count` entries before position `i`, or as many as there are. */
-const before = <Entry>(entries: readonly Entry[], i: number, count: number): Entry[] => entries.slice(Math.max(0, i - count), Math.max(0, i));
+/** A metric of a day as the calculations write it. */
+const metricOf = <Name extends string>(day: Record<Name, number | null> & { unavailable: Partial<Record<Name, Reason>> }, name: Name): Metric =>
+  day[name] ?? day.unavailable[name]!;
 
 function futuresSeries(rows: readonly FuturesDay[], period: MarketPeriod): Series {
-  const { imbalancePct } = takerFlows(rows, period).flows;
-  const earlier = (i: number) => before(imbalancePct, i, FUTURES_LOOKBACK).filter((value) => typeof value === 'number');
-  return { ...daily(rows), value: (i) => imbalancePct[i], available: (i) => earlier(i).length, score: (i) => rankAmong(imbalancePct[i] as number, earlier(i)) };
+  const { days, detail, earlierAdjusted } = pressureReadings(rows, period);
+  return {
+    ...daily(days),
+    available: earlierAdjusted,
+    at(i) {
+      if (!days[i]) return undefined;
+      const day = detail(i);
+      const { earlierOpenInterest, earlierFunding, fallbacks } = day;
+      return {
+        value: metricOf(day, 'logImbalance'),
+        adjustment: fill({ earlierOpenInterest, earlierFunding, fallbacks }, STEPS.futures, (step) => metricOf(day, step)),
+        score: metricOf(day, 'adjustedPercentile'),
+        isProvisional: day.provisional.includes('adjustedPercentile'),
+      };
+    },
+  };
 }
 
 function onchainSeries(rows: readonly TransactionsDay[], period: OnchainPeriod): Series {
-  const days = daily(rows);
-  /** How many complete days in a row end on each day. */
-  const streaks: number[] = [];
-  for (const row of rows) {
-    const i = days.indexOf(row.date);
-    streaks[i] = Object.values(row).includes(null) ? 0 : (streaks[i - 1] ?? 0) + 1;
-  }
-  // The newest day is at most six days after a finished Friday, and the oldest week that can be needed ends five weeks before it.
-  const { observations } = analyseTransactions(rows, period, 42);
-  // This index has ranked its own measures already. They need every earlier value.
-  const score = (i: number) => {
-    const day = observations[i - days.indexOf(observations[0].date)];
-    return day && (day.score ?? day.unavailable.score!);
+  const { days, detail, earlierAdjusted } = feeReadings(rows, period);
+  return {
+    ...daily(days),
+    available: earlierAdjusted,
+    at(i) {
+      if (!days[i]) return undefined;
+      const day = detail(i);
+      const { earlierPending, earlierPendingAboveZero, earlierMomentum, fallbacks } = day;
+      return {
+        value: metricOf(day, 'feesPerBlock'),
+        adjustment: fill({ earlierPending, earlierPendingAboveZero, earlierMomentum, fallbacks }, STEPS.onchain, (step) => metricOf(day, step)),
+        score: metricOf(day, 'score'),
+        isProvisional: day.provisional.includes('score'),
+      };
+    },
   };
-  return { ...days, value: score, available: (i) => before(streaks, i, METHOD.referenceDays).filter((streak) => streak >= period).length, score };
 }
 
 /** One input for the week that ends on a Friday. */
 function read(name: InputName, series: Series, period: number, friday: string, { dataset, sources }: Stored<unknown>): Reading {
-  const { title, data, per, calendar, full, least } = INPUTS[name];
+  const { title, data, per, calendar, full } = INPUTS[name];
+  const least = leastOf(full);
   const { startDate, endDate } = windowOf(name, period, friday);
   const { last } = series;
   if (!last) {
@@ -245,27 +277,32 @@ function read(name: InputName, series: Series, period: number, friday: string, {
   const late = Math.max(0, calendar(last, endDate).length - 1);
   const end = late ? series.indexOf(last) + late : series.indexOf(endDate);
   const available = series.available(end);
-  const tooShort = unknown('insufficient_history', `${title} history available for ${available} of ${full} ${per}, and ${least < full ? `at least ${least}` : 'all'} are needed.`);
-  const value = late ? unknown('not_arrived', `Still waiting for the ${data} of ${endDate}.`) : (series.value(end) ?? tooShort);
-  const score = !late && available < least ? tooShort : typeof value === 'number' ? series.score(end) : value;
-  const isProvisional = typeof score === 'number' && (available < full || !!series.isProvisional?.(end));
-  return { startDate, endDate, history: { available, full }, isProvisional, sources, value, adjustment: series.adjustment?.(end) ?? null, score };
+  const tooShort = unknown('insufficient_history', `${title} history available for ${available} of ${full} ${per}, and at least ${least} are needed.`);
+  const now = late ? undefined : series.at(end);
+  const value = late ? unknown('not_arrived', `Still waiting for the ${data} of ${endDate}.`) : (now?.value ?? tooShort);
+  const own = now && typeof value === 'number' ? now.score : value;
+  // Says how much history there is, unless something else is missing as well, such as a whole feed.
+  const score = available < least && typeof own !== 'number' && own.code === 'insufficient_history' ? tooShort : own;
+  const isProvisional = typeof score === 'number' && !!now?.isProvisional;
+  return { startDate, endDate, history: { available, full }, isProvisional, sources, value, adjustment: now?.adjustment ?? null, score };
+}
+
+const SERIES: { [Name in InputName]: (rows: StoredInputs[Name]['rows'], period: Periods[Name]) => Series } = { etf: etfSeries, futures: futuresSeries, onchain: onchainSeries };
+
+/** One input's readings for the week that ends on `friday` and the five before it, newest first. The index never needs an older one. */
+export function weeksOf<Name extends InputName>(name: Name, stored: StoredInputs[Name], period: Periods[Name], friday: string): Reading[] {
+  // Only real data counts. An input that has none is unavailable.
+  const series = SERIES[name](stored.dataset === 'real' ? stored.rows : [], period);
+  return [0, 1, 2, 3, 4, 5].map((back) => read(name, series, period, shift(friday, -7 * back), stored));
 }
 
 /**
- * The Bitcoin Demand Index for the week that ends on `friday`. While that one isn't complete, it shows the newest week
- * that is, but none that ended more than four weeks before it.
+ * The Bitcoin Demand Index for the week that ends on `friday`, from the `weeksOf` each input. While that week isn't complete,
+ * it shows the newest one that is, but none that ended more than four weeks before it.
  */
-export function analyseDemandIndex(stored: StoredInputs, periods: Periods, friday: string): DemandIndex {
-  // Only real data counts. An input that has none is unavailable.
-  const real = <Row>({ dataset, rows }: Stored<Row>) => (dataset === 'real' ? rows : []);
-  const series: Record<InputName, Series> = {
-    etf: etfSeries(real(stored.etf), periods.etf),
-    futures: futuresSeries(real(stored.futures), periods.futures),
-    onchain: onchainSeries(real(stored.onchain), periods.onchain),
-  };
-  const week = (back: number) =>
-    Object.fromEntries(NAMES.map((name) => [name, read(name, series[name], periods[name], shift(friday, -7 * back), stored[name])])) as Week;
+export function analyseDemandIndex(weeks: Record<InputName, Reading[]>, periods: Periods, friday: string): DemandIndex {
+  /** The week that ended `back` weeks earlier. */
+  const week = (back: number) => Object.fromEntries(NAMES.map((name) => [name, weeks[name][back]])) as Week;
   const shown = [0, 1, 2, 3, 4].find((back) => typeof indexOf(week(back)) === 'number') ?? 0;
   return {
     dataMode: 'real',

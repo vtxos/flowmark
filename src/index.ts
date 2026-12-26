@@ -1,14 +1,15 @@
 import { analyse, isSynthetic, METHOD as ETF_METHOD, PERIODS, type EtfDemand, type Period, type SessionRow } from './demand.ts';
-import { analyseDemandIndex, latestFriday } from './demand-index.ts';
+import { analyseDemandIndex, latestFriday, NAMES, weeksOf, type InputName, type Periods, type Reading, type StoredInputs } from './demand-index.ts';
 import { demoIndex } from './demand-index-demo.ts';
-import { analyseFutures, expectedDate as expectedFuturesDate, type FuturesDemand } from './futures.ts';
+import { analyseFutures, daysFor as futuresDaysFor, expectedDate as expectedFuturesDate, METHOD as FUTURES_METHOD, type FuturesDemand } from './futures.ts';
 import { fetchFutures, FUTURES_VERSION, readFutures, summariseFutures } from './futures-feed.ts';
 import { fetchHoldings, HOLDINGS_VERSION, readHoldings, SESSION_ROWS, summarise, USD_SOURCE } from './holdings.ts';
 import { RANGES, type Range } from './series.ts';
 import {
   analyseTransactions,
+  daysFor as transactionsDaysFor,
   expectedDate as expectedTransactionsDate,
-  METHOD,
+  METHOD as TRANSACTIONS_METHOD,
   PERIODS as TRANSACTIONS_PERIODS,
   type Period as TransactionsPeriod,
   type TransactionalDemand,
@@ -24,7 +25,7 @@ const DISPLAYED = 252;
  */
 async function answered(
   { DB: db, CF_VERSION_METADATA: code }: Env,
-  table: 'answers' | 'futures_answers' | 'transactions_answers' | 'index_answers',
+  table: 'answers' | 'futures_answers' | 'transactions_answers' | 'index_inputs',
   key: Record<string, string | number>,
   due: string,
   dataVersion: string,
@@ -77,50 +78,82 @@ const etfDemand = (env: Env, period: Period) =>
     return { version, answer };
   });
 
-// These two always read a whole year, so the range never changes the current values, plus what its oldest day is compared with.
+// These two always read enough for the longest range, so that the range never changes the current values.
 const futuresDemand = (env: Env, period: Period, range: Range) => {
   const expectedDate = expectedFuturesDate(Date.now());
   return answered(env, 'futures_answers', { period, chart_range: range }, expectedDate, FUTURES_VERSION, async (db) => {
-    const { dataset, feeds, days, version } = await readFutures(db, RANGES['1Y'] + 2 * period - 1);
-    const { lastCompleteDate, current, observations } = analyseFutures(days, period);
-    const answer: FuturesDemand = { period, range, dataset, expectedDate, lastCompleteDate, feeds, current, observations: observations.slice(-RANGES[range]) };
+    const { dataset, feeds, days, version } = await readFutures(db, futuresDaysFor(RANGES['1Y'], period));
+    const answer: FuturesDemand = { period, range, dataset, method: FUTURES_METHOD, expectedDate, feeds, ...analyseFutures(days, period, RANGES[range]) };
     return { version, answer };
   });
 };
 const transactionalDemand = (env: Env, period: TransactionsPeriod, range: Range) => {
   const expectedDate = expectedTransactionsDate(Date.now());
   return answered(env, 'transactions_answers', { period, chart_range: range }, expectedDate, TRANSACTIONS_VERSION, async (db) => {
-    const { dataset, coverage, days, version } = await readTransactions(db, RANGES['1Y'] + METHOD.referenceDays + 2 * period - 1);
-    const answer: TransactionalDemand = { period, range, dataset, method: METHOD, expectedDate, coverage, ...analyseTransactions(days, period, RANGES[range]) };
+    const { dataset, coverage, days, version } = await readTransactions(db, transactionsDaysFor(RANGES['1Y'], period));
+    const answer: TransactionalDemand = { period, range, dataset, method: TRANSACTIONS_METHOD, expectedDate, coverage, ...analyseTransactions(days, period, RANGES[range]) };
     return { version, answer };
   });
 };
 
+/** The newest day can be six days after the last Friday, and the oldest week the index can need ends five weeks before it. */
+const INDEX_DAYS = 6 + 5 * 7 + 1;
+/** How the index reads each input, and the version of its data. */
+const INPUTS: { [Name in InputName]: { dataVersion: string; read(db: D1Database, period: Periods[Name]): Promise<StoredInputs[Name] & { version: number }> } } = {
+  etf: { dataVersion: HOLDINGS_VERSION, read: readHoldings },
+  futures: {
+    dataVersion: FUTURES_VERSION,
+    async read(db, period) {
+      const { dataset, feeds, days, version } = await readFutures(db, futuresDaysFor(INDEX_DAYS, period));
+      return { dataset, sources: [...new Set(feeds.flatMap(({ provider }) => provider ?? []))], rows: days, version };
+    },
+  },
+  onchain: {
+    dataVersion: TRANSACTIONS_VERSION,
+    async read(db, period) {
+      const { dataset, coverage, days, version } = await readTransactions(db, transactionsDaysFor(INDEX_DAYS, period));
+      return { dataset, sources: [...new Set(coverage.flatMap(({ providers }) => providers))], rows: days, version };
+    },
+  },
+};
+/** What the index needs of one input. */
+interface InputAnswer {
+  dataset: StoredInputs[InputName]['dataset'];
+  weeks: Reading[];
+}
+const inputAnswer = <Name extends InputName>(env: Env, name: Name, period: Periods[Name], friday: string) =>
+  answered(env, 'index_inputs', { input: name, period }, friday, INPUTS[name].dataVersion, async (db) => {
+    const stored = await INPUTS[name].read(db, period);
+    const answer: InputAnswer = { dataset: stored.dataset, weeks: weeksOf(name, stored, period, friday) };
+    return { version: stored.version, answer };
+  });
+/**
+ * Gives one input an invocation of its own. The free plan's 10 ms of CPU are for each invocation, and all three inputs together
+ * can take longer. Only this Worker can call it, through `ctx.exports`.
+ */
+export const indexInput = {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const [name, period, friday] = await request.json<[InputName, Periods[InputName], string]>();
+    return new Response(await inputAnswer(env, name, period, friday));
+  },
+};
+
 /** `npm run demo` sets DEMO, and then the example needs no data at all. */
-async function demandIndex(env: Env & { DEMO?: string }, etf: Period, futures: Period, onchain: TransactionsPeriod): Promise<string> {
+async function demandIndex(env: Env & { DEMO?: string }, etf: Period, futures: Period, onchain: TransactionsPeriod, ctx: ExecutionContext): Promise<string> {
   const periods = { etf, futures, onchain };
   if (env.DEMO) return JSON.stringify(demoIndex(periods));
   const friday = latestFriday(Date.now());
-  const key = { etf_period: etf, futures_period: futures, onchain_period: onchain };
-  const dataVersion = [HOLDINGS_VERSION, FUTURES_VERSION, TRANSACTIONS_VERSION].join(` || ' ' || `);
-  return answered(env, 'index_answers', key, friday, dataVersion, async (db) => {
-    // The newest day can be six days after that Friday, and the oldest week that can be needed ends five weeks before it.
-    const days = (period: number) => 365 + period + 6 + 5 * 7;
-    const [holdings, takers, chain] = await Promise.all([readHoldings(db), readFutures(db, days(futures)), readTransactions(db, days(onchain))]);
-    const datasets = [holdings.dataset, takers.dataset, chain.dataset];
-    // Demo data gives the example, but only as long as there is no real data at all.
-    const isDemo = datasets.includes('synthetic') && !datasets.includes('real');
-    const provider = takers.feeds.find(({ feed }) => feed === 'taker-buy-sell-stats')?.provider;
-    const stored = {
-      etf: holdings,
-      futures: { dataset: takers.dataset, sources: provider ? [provider] : [], rows: takers.days },
-      onchain: { dataset: chain.dataset, sources: [...new Set(chain.coverage.flatMap(({ providers }) => providers))], rows: chain.days },
-    };
-    return {
-      version: [holdings.version, takers.version, chain.version].join(' '),
-      answer: isDemo ? demoIndex(periods) : analyseDemandIndex(stored, periods, friday),
-    };
-  });
+  const inputs = await Promise.all(
+    NAMES.map(async (name) => {
+      const body = JSON.stringify([name, periods[name], friday]);
+      return (await ctx.exports.indexInput.fetch('https://flowmark/', { method: 'POST', body })).json<InputAnswer>();
+    }),
+  );
+  const datasets = inputs.map(({ dataset }) => dataset);
+  // Demo data gives the example, but only as long as there is no real data at all.
+  const isDemo = datasets.includes('synthetic') && !datasets.includes('real');
+  const weeks = Object.fromEntries(NAMES.map((name, i) => [name, inputs[i].weeks])) as Record<InputName, Reading[]>;
+  return JSON.stringify(isDemo ? demoIndex(periods) : analyseDemandIndex(weeks, periods, friday));
 }
 
 /** The scheduled imports, by the exact text of their schedule in wrangler.jsonc. */
@@ -136,8 +169,8 @@ interface Route {
   parameters: Record<string, [allowed: readonly (string | number)[], usual: string | number]>;
   /** Whether it refuses other parameters and repeated ones. The older endpoints ignore them. */
   isStrict?: boolean;
-  /** Gets the values in the order of `parameters`. */
-  answer(env: Env, ...values: (string | number)[]): Promise<string>;
+  /** Gets the values in the order of `parameters`, and then the context. */
+  answer(env: Env, ...values: (string | number | ExecutionContext)[]): Promise<string>;
 }
 const range: Route['parameters'][string] = [Object.keys(RANGES), '3M'];
 const ROUTES: Record<string, Route> = {
@@ -155,7 +188,7 @@ const ROUTES: Record<string, Route> = {
 const badRequest = (error: string) => Response.json({ error }, { status: 400 });
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const { pathname, searchParams } = new URL(request.url);
     const route = ROUTES[pathname];
     if (!route) return Response.json({ error: 'Not found' }, { status: 404 });
@@ -175,7 +208,7 @@ export default {
       values.push(value);
     }
     try {
-      return new Response(await route.answer(env, ...values), {
+      return new Response(await route.answer(env, ...values, ctx), {
         headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
       });
     } catch (error) {

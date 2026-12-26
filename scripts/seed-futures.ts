@@ -13,12 +13,10 @@ export const generator = (n: number) => ({
   isWeekend: new Date(n * DAY).getUTCDay() % 6 === 0,
 });
 
-/**
- * Invented values for the 420 UTC days before `today`, enough for a year of 20-day comparisons.
- */
+/** Invented values for the 800 UTC days before `today`, enough for an index with a full history at every period. */
 export function syntheticValues(today: string): FuturesValue[] {
   const end = Date.parse(today) / DAY;
-  return Array.from({ length: 420 }, (_, i) => end - 420 + i).flatMap((n) => {
+  return Array.from({ length: 800 }, (_, i) => end - 800 + i).flatMap((n) => {
     const { wave, noise, isWeekend } = generator(n);
     const close = 64_000 + 9_000 * wave(210) + 3_500 * wave(47) + 900 * noise(1);
     const openInterestBtc = 340_000 + 35_000 * wave(160) + 12_000 * wave(33) + 4_000 * noise(2);

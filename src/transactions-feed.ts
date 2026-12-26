@@ -16,8 +16,8 @@ const DAY = 86_400;
 const dayOf = (seconds: number) => new Date(seconds * 1_000).toISOString().slice(0, 10);
 const startOf = (date: string) => Date.parse(date) / 1_000;
 
-/** Adds a number from a reply to a sum. Anything but a whole number, such as null, spoils the sum, so that it isn't saved. */
-const add = (sum: number, n: number) => (Number.isSafeInteger(n) ? sum + n : NaN);
+/** Adds a number from a reply to a sum. Anything but a whole number from 0 up, such as null, spoils the sum, so that it isn't saved. */
+const add = (sum: number, n: number) => (Number.isSafeInteger(n) && n >= 0 ? sum + n : NaN);
 
 /** Asks for one address. A busy server or a broken reply gets two more tries. */
 async function load<T>(url: string, read: (reply: string) => T, pause: number, headers?: Record<string, string>): Promise<T> {
@@ -35,9 +35,9 @@ async function load<T>(url: string, read: (reply: string) => T, pause: number, h
   }
 }
 
-const COLUMNS = { feesSats: 'tx_fee_total_sum', blocks: 'blocks_count', transactions: 'tx_count_total_sum', transferredSats: 'tx_output_value_total_sum' };
+const COLUMNS = { feesSats: 'tx_fee_total_sum', blocks: 'blocks_count' };
 
-/** Everything about confirmed transactions, from the end of a file with one line a day since 2009. */
+/** The fees and blocks of each day, from the end of a file with one line a day since 2009. */
 async function fromBitcoinVisuals(dates: string[], pause: number): Promise<TransactionsValue[]> {
   const lines = (bytes: string) =>
     load('https://bitcoinvisuals.com/static/data/data_daily.csv', (reply) => reply.split(/\r?\n/), pause, { Range: `bytes=${bytes}` });
@@ -60,7 +60,7 @@ async function fromBitcoinVisuals(dates: string[], pause: number): Promise<Trans
   );
 }
 
-/** Transactions waiting for a block: hourly counts from one node, averaged over the day. */
+/** The fees of all transactions waiting for a block: hourly totals from one node, averaged over the day. */
 async function fromJohoe(dates: string[], pause: number): Promise<TransactionsValue[]> {
   const values: TransactionsValue[] = [];
   // Replies about more than four days often break off on the way.
@@ -68,15 +68,20 @@ async function fromJohoe(dates: string[], pause: number): Promise<TransactionsVa
     const piece = dates.slice(i, i + 4);
     const readings = await load(
       `https://johoe.jochen-hoenicke.de/queue/2/db.php?s=${startOf(piece[0])}&e=${startOf(piece.at(-1)!) + DAY - 1}&i=60`,
-      (reply): [seconds: number, countsByFee: number[]][] => JSON.parse(reply.slice(reply.indexOf('(') + 1, reply.lastIndexOf(')'))),
+      // What is waiting, split by how much each transaction pays for its size: how many, how large, and their fees in satoshis.
+      (reply): [seconds: number, counts: number[], sizes: number[], fees: number[]][] => JSON.parse(reply.slice(reply.indexOf('(') + 1, reply.lastIndexOf(')'))),
       pause,
     );
     const byDay = Map.groupBy(readings, ([seconds]) => dayOf(seconds));
     for (const date of piece) {
-      const counts = (byDay.get(date) ?? []).map(([, byFee]) => byFee.reduce(add, 0));
+      const totals = (byDay.get(date) ?? []).map(([, counts, , fees]) => {
+        const total = fees.reduce(add, 0);
+        // Its oldest readings list no fees at all. No fees are only true while nothing is waiting.
+        return total > 0 || counts.reduce(add, 0) === 0 ? total : NaN;
+      });
       // With fewer than half of the hours, the node was off for too long to speak of an average day.
-      if (counts.length < 12) continue;
-      values.push({ date, metric: 'pending', value: counts.reduce(add, 0) / counts.length, coverage: Math.min(1, counts.length / 24) });
+      if (totals.length < 12) continue;
+      values.push({ date, metric: 'pendingFeesSats', value: totals.reduce(add, 0) / totals.length, coverage: Math.min(1, totals.length / 24) });
     }
   }
   return values;
@@ -86,18 +91,14 @@ interface Block {
   id: string;
   previousblockhash: string;
   mediantime: number;
-  tx_count: number;
-  extras: { totalFees: number; totalOutputAmt: number };
+  extras: { totalFees: number };
 }
 
-/**
- * Everything about confirmed transactions, added up from the blocks, newest first. As in the daily file,
- * a block belongs to the day of its median time, and the transaction that pays its miner doesn't count.
- */
+/** The fees and blocks of each day, added up block by block, newest first. As in the daily file, a block belongs to the day of its median time. */
 async function fromMempoolSpace(dates: string[], pause: number): Promise<TransactionsValue[]> {
   const ask = <T>(path: string) => load(`https://mempool.space/api/v1/${path}`, (reply) => JSON.parse(reply) as T, pause);
   const [start, end] = [startOf(dates[0]), startOf(dates.at(-1)!) + DAY];
-  const days = new Map(dates.map((date) => [date, { feesSats: 0, blocks: 0, transactions: 0, transferredSats: 0 }]));
+  const days = new Map(dates.map((date) => [date, { feesSats: 0, blocks: 0 }]));
   // The median time is about an hour behind, so three hours later there is a block of the next day.
   let { height } = await ask<{ height: number }>(`mining/blocks/timestamp/${end + 3 * 3_600}`);
   for (let above: Block | undefined; ; height -= 15) {
@@ -116,8 +117,6 @@ async function fromMempoolSpace(dates: string[], pause: number): Promise<Transac
       if (!day) continue;
       day.feesSats = add(day.feesSats, block.extras.totalFees);
       day.blocks += 1;
-      day.transactions = add(day.transactions, block.tx_count) - 1;
-      day.transferredSats = add(day.transferredSats, block.extras.totalOutputAmt);
     }
   }
 }
@@ -150,7 +149,7 @@ export async function fetchTransactions(db: D1Database, count = DAYS, pause = 5_
     try {
       const values = await fetchDays(wanted, pause);
       if (!values.length) throw new Error('no finished days');
-      const invalid = values.find(({ metric, value }) => !(metric === 'pending' ? Number.isFinite(value) : Number.isSafeInteger(value)) || value < 0);
+      const invalid = values.find(({ metric, value }) => !(metric === 'pendingFeesSats' ? Number.isFinite(value) : Number.isSafeInteger(value)));
       if (invalid) throw new Error(`invalid ${invalid.metric} for ${invalid.date}`);
       await saveTransactions(db, 'real', provider, values);
       fetched.push(...values);
@@ -173,7 +172,7 @@ export async function fetchTransactions(db: D1Database, count = DAYS, pause = 5_
 export function summariseTransactions(values: readonly TransactionsValue[]): string {
   const byDay = Map.groupBy(values, ({ date }) => date);
   const dates = [...byDay.keys()].sort();
-  const incomplete = dates.filter((date) => byDay.get(date)!.length < 5);
+  const incomplete = dates.filter((date) => byDay.get(date)!.length < INPUTS.length);
   return `Saved ${dates.length} on-chain days, ${dates[0]} to ${dates.at(-1)}.${incomplete.length ? ` Incomplete: ${incomplete.join(', ')}.` : ''}`;
 }
 
@@ -183,7 +182,9 @@ const DATASET = '(SELECT MIN(dataset) FROM transactions_daily)';
 /** Grows with every change to a value, like `HOLDINGS_VERSION`. */
 export const TRANSACTIONS_VERSION = `(SELECT count FROM data_changes WHERE table_name = 'transactions_daily')`;
 
-const INPUTS: InputName[] = ['feesSats', 'blocks', 'transactions', 'transferredSats', 'pending'];
+const INPUTS: InputName[] = ['feesSats', 'blocks', 'pendingFeesSats'];
+/** Older days also have values that nothing uses any more. */
+const IS_INPUT = `metric IN (${INPUTS.map((name) => `'${name}'`).join(', ')})`;
 
 /** The newest `count` days, what is stored of each input, and the version of the data they belong to. */
 export async function readTransactions(
@@ -195,14 +196,14 @@ export async function readTransactions(
       .prepare(
         `SELECT date, MIN(coverage) AS coverage, ${INPUTS.map((name) => `MAX(value) FILTER (WHERE metric = '${name}') AS ${name}`).join(', ')}
          FROM transactions_daily
-         WHERE dataset = ${DATASET} AND date > date((SELECT MAX(date) FROM transactions_daily WHERE dataset = ${DATASET}), ?)
+         WHERE dataset = ${DATASET} AND ${IS_INPUT} AND date > date((SELECT MAX(date) FROM transactions_daily WHERE dataset = ${DATASET}), ?)
          GROUP BY date ORDER BY date`,
       )
       .bind(`-${count} days`),
     db.prepare(
       `SELECT dataset, metric, json_group_array(DISTINCT provider) AS providers, MIN(date) AS firstDate, MAX(date) AS lastDate,
          COUNT(*) AS days, COUNT(*) FILTER (WHERE coverage < 1) AS partialDays, MAX(retrieved_at) AS retrievedAt
-       FROM transactions_daily WHERE dataset = ${DATASET} GROUP BY metric`,
+       FROM transactions_daily WHERE dataset = ${DATASET} AND ${IS_INPUT} GROUP BY metric`,
     ),
     db.prepare(`SELECT ${TRANSACTIONS_VERSION} AS version`),
   ]);
