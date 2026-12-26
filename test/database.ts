@@ -16,13 +16,17 @@ export const env: Env = {
 };
 
 const migrations = readdirSync('migrations').sort().map((file) => readFileSync(join('migrations', file), 'utf8'));
-const statements = migrations.join('\n').split(';').filter((sql) => sql.trim());
+// A trigger is one line with two semicolons, and only the last one ends it.
+const statements = migrations.join('\n').split(/;$/m).filter((sql) => sql.trim());
 
 beforeEach(async () => {
   await env.DB.batch(
-    [...['etf_daily', 'fund_holdings', 'answers'].map((table) => `DROP TABLE IF EXISTS ${table}`), ...statements].map(
-      (sql) => env.DB.prepare(sql),
-    ),
+    [
+      ...['etf_daily', 'fund_holdings', 'answers', 'futures_daily', 'futures_answers', 'transactions_daily', 'transactions_answers', 'index_answers', 'data_changes'].map(
+        (table) => `DROP TABLE IF EXISTS ${table}`,
+      ),
+      ...statements,
+    ].map((sql) => env.DB.prepare(sql)),
   );
 });
 after(async () => {

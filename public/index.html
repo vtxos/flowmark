@@ -8,12 +8,19 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7'/%3E%3Cpath d='M6 21a10 10 0 0 1 20 0' fill='none' stroke='%23fff' stroke-width='4'/%3E%3Ccircle cx='16' cy='21' r='2.5' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="preload" href="/fonts/space-mono-700.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="modulepreload" href="/common.js">
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header>
     <span class="brand">flowmark.</span>
+    <nav aria-label="Pages">
+      <a href="/" aria-current="page">Spot ETFs</a>
+      <a href="/futures">Futures</a>
+      <a href="/transactions">On-chain</a>
+      <a href="/index-demand">Index</a>
+    </nav>
     <span class="badge" id="badge" hidden></span>
   </header>
   <p class="disclaimer">This dashboard is for its owner’s personal use only. Please don’t copy or reuse the data.</p>

@@ -7,8 +7,10 @@
   "routes": [{ "pattern": "flowmark.vtxos.com", "custom_domain": true }],
   "workers_dev": false,
   "preview_urls": false,
-  // Fetches new balances on Mondays at 06:00 UTC, before U.S. markets open.
-  "triggers": { "crons": ["0 6 * * MON"] },
+  // Every day, all in UTC: at 01:00 the futures data of the day that has just ended, at 03:00 its on-chain data, whose last
+  // blocks take longer to settle, and at 06:00 the newest ETF balances, before U.S. markets open.
+  // JOBS in src/index.ts must have the same texts.
+  "triggers": { "crons": ["0 6 * * *", "0 1 * * *", "0 3 * * *"] },
   "secrets": { "required": ["CRYPTOQUANT_API_KEY"] },
   "observability": { "enabled": true },
   // Tells stored answers of an earlier version apart.

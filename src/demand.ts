@@ -1,4 +1,5 @@
 import { tradingSessions } from './calendar.ts';
+import { rankAmong, type Reason } from './series.ts';
 
 /** Earlier rates each percentile is ranked against. */
 export const LOOKBACK = 252;
@@ -30,17 +31,6 @@ export interface SessionRow {
   /** The status of every other fund with a record. */
   others: string;
   sources: string;
-}
-
-export interface Reason {
-  code:
-    | 'insufficient_history'
-    | 'missing_report'
-    | 'coverage_changed'
-    | 'zero_opening_balance'
-    | 'comparison_unavailable'
-    | 'missing_usd_flow';
-  detail: string;
 }
 
 export type MetricName =
@@ -118,9 +108,8 @@ const tooShort = (needed: number, index: number) =>
   unknown('insufficient_history', `Needs ${needed} closes, and only ${index + 1} ${index ? 'are' : 'is'} available up to this session.`);
 const inBtc = (sats: Metric): Metric => (sats.value === null ? sats : known(sats.value / SATS_PER_BTC));
 
-/** One trading session's close. `funds` and `balances` are those of its `SessionRow`. */
-interface Close extends Pick<SessionRow, 'date' | 'funds' | 'balances'> {
-  sources: string[];
+/** One trading session's close. The first four are those of its `SessionRow`. */
+interface Close extends Pick<SessionRow, 'date' | 'funds' | 'balances' | 'sources'> {
   total: Metric;
   coverage: Coverage;
 }
@@ -157,7 +146,7 @@ function closesFrom(rows: readonly SessionRow[]): Close[] {
       date,
       funds,
       balances,
-      sources: (JSON.parse(sources) as string[]).sort(),
+      sources,
       total: isComplete
         ? known(sats!)
         : unknown(
@@ -190,6 +179,34 @@ function change(opening: Close, closing: Close): Metric {
     );
   }
   return known(closing.total.value - opening.total.value);
+}
+
+/** The change in total holdings over the `span` sessions up to each close. */
+const changesOver = (closes: readonly Close[], span: number) =>
+  closes.map((close, i) => (i < span ? tooShort(span + 1, i) : change(closes[i - span], close)));
+
+/** The demand rate at each close: its change over the period, in percent of the holdings the period opened with. */
+const ratesFrom = (closes: readonly Close[], changes: readonly Metric[], period: Period) =>
+  changes.map((flow, i): Metric => {
+    if (flow.value === null) return flow;
+    const opening = closes[i - period];
+    if (!opening.total.value) return unknown('zero_opening_balance', `Total holdings were zero on ${opening.date}.`);
+    // Dividing first keeps equal ratios exactly equal, which ties and unchanged rates rely on.
+    return known((flow.value / opening.total.value) * 100);
+  });
+
+/**
+ * Only the demand rates, for the Bitcoin Demand Index. `compare` gives the change in satoshis between two closes, or
+ * why they can't be compared.
+ */
+export function demandRates(rows: readonly SessionRow[], period: Period) {
+  const closes = closesFrom(rows);
+  const plain = (metric: Metric) => (metric.value === null ? metric.reason : metric.value);
+  return {
+    dates: closes.map(({ date }) => date),
+    rates: ratesFrom(closes, changesOver(closes, period), period).map(plain),
+    compare: (opening: number, closing: number) => plain(change(closes[opening], closes[closing])),
+  };
 }
 
 /** Names the direction of the current rate and how it compares with the previous period's. */
@@ -250,37 +267,25 @@ export function analyse(
   period: Period = 5,
 ): Pick<EtfDemand, 'current' | 'observations'> {
   const closes = closesFrom(rows);
-  const changesOver = (span: number) =>
-    closes.map((close, i) => (i < span ? tooShort(span + 1, i) : change(closes[i - span], close)));
-
-  const dailyChanges = changesOver(1);
-  const netFlows = changesOver(period);
-  const rates = netFlows.map((flow, i): Metric => {
-    if (flow.value === null) return flow;
-    const opening = closes[i - period];
-    if (!opening.total.value) return unknown('zero_opening_balance', `Total holdings were zero on ${opening.date}.`);
-    // Dividing first keeps equal ratios exactly equal, which ties and unchanged rates rely on.
-    return known((flow.value / opening.total.value) * 100);
-  });
+  const dailyChanges = changesOver(closes, 1);
+  const netFlows = changesOver(closes, period);
+  const rates = ratesFrom(closes, netFlows, period);
   const previousRates = rates.map((_, i) => (i < 2 * period ? tooShort(2 * period + 1, i) : rates[i - period]));
   const momentum = rates.map((rate, i): Metric => {
     const previous = previousRates[i];
     if (previous.value === null) return previous;
     return rate.value === null ? rate : known(rate.value - previous.value);
   });
+  const values = rates.map(({ value }) => value);
   const percentiles = rates.map((rate, i): Metric => {
     if (i < LOOKBACK + period) return tooShort(LOOKBACK + period + 1, i);
     if (rate.value === null) return rate;
-    let [lower, tied, gaps] = [0, 0, 0];
-    for (const { value } of rates.slice(i - LOOKBACK, i)) {
-      if (value === null) gaps++;
-      else if (value < rate.value) lower++;
-      else if (value === rate.value) tied++;
-    }
-    if (gaps) {
+    const earlier = values.slice(i - LOOKBACK, i);
+    if (earlier.includes(null)) {
+      const gaps = earlier.filter((value) => value === null).length;
       return unknown('comparison_unavailable', `${gaps} of the ${LOOKBACK} earlier rates ${gaps === 1 ? 'is' : 'are'} unavailable.`);
     }
-    return known(Math.round((100 * (lower + 0.5 * tied)) / LOOKBACK));
+    return known(Math.round(rankAmong(rate.value, earlier as number[])));
   });
   const usdOver = (span: number, i: number): Metric => {
     if (i < span - 1) return tooShort(span, i);
@@ -312,7 +317,7 @@ export function analyse(
       values[name] = metric.value;
       if (metric.value === null) unavailable[name] = metric.reason;
     }
-    return { date, sources, coverage, ...values, unavailable };
+    return { date, sources: (JSON.parse(sources) as string[]).sort(), coverage, ...values, unavailable };
   });
 
   const t = closes.findLastIndex((close) => close.total.value !== null);

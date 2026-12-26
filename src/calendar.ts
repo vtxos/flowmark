@@ -57,20 +57,23 @@ function holidays(year: number): Set<string> {
 const holidaysByYear = new Map<number, Set<string>>();
 
 /** Whether U.S. exchanges open on a YYYY-MM-DD date. Half days count. */
-export function isTradingSession(date: string): boolean {
-  const day = new Date(`${date}T00:00:00Z`);
-  if (day.getUTCDay() % 6 === 0) return false;
-  const year = day.getUTCFullYear();
+export function isTradingSession(date: string, weekday = new Date(date).getUTCDay()): boolean {
+  if (weekday % 6 === 0) return false;
+  const year = Number(date.slice(0, 4));
   if (!holidaysByYear.has(year)) holidaysByYear.set(year, holidays(year));
   return !holidaysByYear.get(year)!.has(date);
 }
 
+/** Every date from `first` to `last`, inclusive. */
+export function calendarDays(first: string, last: string): string[] {
+  const days: string[] = [];
+  const end = Date.parse(last);
+  for (let time = Date.parse(first); time <= end; time += DAY) days.push(iso(time));
+  return days;
+}
+
 /** Every trading session from `first` to `last`, inclusive. */
 export function tradingSessions(first: string, last: string): string[] {
-  const sessions: string[] = [];
-  for (let time = Date.parse(first); time <= Date.parse(last); time += DAY) {
-    const date = iso(time);
-    if (isTradingSession(date)) sessions.push(date);
-  }
-  return sessions;
+  const weekday = new Date(first).getUTCDay();
+  return calendarDays(first, last).filter((date, i) => isTradingSession(date, (weekday + i) % 7));
 }

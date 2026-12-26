@@ -3,7 +3,7 @@ import { getPlatformProxy } from 'wrangler';
 import { fetchHoldings, summarise } from '../src/holdings.ts';
 import { formatHoldings } from './seed-holdings.ts';
 
-// The same import as the Worker's weekly run, into local D1. Reads the key from .dev.vars.
+// The same import as the Worker's daily run, into local D1. Reads the key from .dev.vars.
 const { env, dispose } = await getPlatformProxy<Env>();
 try {
   const rows = await fetchHoldings(env.DB, env.CRYPTOQUANT_API_KEY);

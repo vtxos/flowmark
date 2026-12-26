@@ -1,5 +1,6 @@
 import { isCalendarDate, isTradingSession } from './calendar.ts';
-import { isSynthetic, type FundRecord } from './demand.ts';
+import { request, SOURCE } from './cryptoquant.ts';
+import { isSynthetic, type FundRecord, type SessionRow } from './demand.ts';
 
 /** Where the optional dollar flows come from. */
 export const USD_SOURCE = { name: 'Farside Investors', url: 'https://farside.co.uk/bitcoin-etf-flow-all-data/' };
@@ -15,6 +16,20 @@ export const SESSION_ROWS = `
     json_group_object(fund_id, status) FILTER (WHERE status <> 'reported') AS others,
     json_group_array(DISTINCT source) AS sources
   FROM fund_holdings GROUP BY session_date ORDER BY session_date`;
+
+/** Grows with every change to a balance or a dollar flow, because the database counts them. See migrations/0009_data_changes.sql. */
+export const HOLDINGS_VERSION = `(SELECT SUM(count) FROM data_changes WHERE table_name IN ('fund_holdings', 'etf_daily'))`;
+
+/** Every session, where its balances come from, and the version of the data they belong to. */
+export async function readHoldings(db: D1Database) {
+  const [sessions, versions] = await db.batch([db.prepare(SESSION_ROWS), db.prepare(`SELECT ${HOLDINGS_VERSION} AS version`)]);
+  const rows = sessions.results as unknown as SessionRow[];
+  // Nearly every session has the same list, so only the different ones are read.
+  const lists = new Set(rows.map((row) => row.sources));
+  const sources = [...new Set([...lists].flatMap((list): string[] => JSON.parse(list)))].sort();
+  const dataset: 'real' | 'synthetic' | null = !rows.length ? null : sources.some(isSynthetic) ? 'synthetic' : 'real';
+  return { dataset, sources, rows, version: (versions.results as { version: number }[])[0].version };
+}
 
 export interface HoldingRow extends FundRecord {
   flowSats: number | null;
@@ -53,9 +68,7 @@ export async function saveHoldings(db: D1Database, rows: HoldingRow[]): Promise<
   return { records: rows.length, synthetic };
 }
 
-const SOURCE = 'CryptoQuant';
-const API = 'https://api.cryptoquant.com/v1/btc/fund-data/digital-asset-holdings';
-/** The newest days each run asks for. The free plan has 30, but a paid one sends years, too much for one weekly run. */
+/** The newest days each run asks for. The free plan has 30, but a paid one sends years, too much for one daily run. */
 const DAYS = 40;
 /** Every U.S. spot Bitcoin ETF the feed covers. It leaves out at least MSBT and DEFI. */
 export const FUNDS = ['IBIT', 'FBTC', 'GBTC', 'BTC', 'BITB', 'ARKB', 'HODL', 'BTCO', 'BRRR', 'EZBC', 'BTCW'];
@@ -63,25 +76,6 @@ export const FUNDS = ['IBIT', 'FBTC', 'GBTC', 'BTC', 'BITB', 'ARKB', 'HODL', 'BT
 interface FeedDay {
   date: string;
   digital_asset_holdings: number | null;
-}
-
-async function request(fundId: string, key: string, pause: number): Promise<FeedDay[]> {
-  for (let attempt = 1; ; attempt++) {
-    const response = await fetch(`${API}?symbol=${fundId.toLowerCase()}&window=day&limit=${DAYS}`, {
-      headers: { Authorization: `Bearer ${key}` },
-      signal: AbortSignal.timeout(15_000),
-    });
-    // The free plan allows 10 requests a minute, one less than there are funds.
-    if (response.status === 429 && attempt < 12) {
-      await new Promise((resolve) => setTimeout(resolve, pause));
-      continue;
-    }
-    const body = (await response.json().catch(() => null)) as { status?: { message?: string }; result?: { data?: FeedDay[] } } | null;
-    if (!response.ok || !Array.isArray(body?.result?.data)) {
-      throw new Error(`${SOURCE} request for ${fundId} failed: HTTP ${response.status}, ${body?.status?.message ?? 'unexpected response'}`);
-    }
-    return body.result.data;
-  }
 }
 
 /** One record per trading session, leaving out the feed's weekends and holidays. */
@@ -124,7 +118,8 @@ export async function fetchHoldings(db: D1Database, key: string | undefined, pau
   const failures: string[] = [];
   for (const fundId of FUNDS) {
     try {
-      const records = toRecords(fundId, await request(fundId, key, pause));
+      const path = `fund-data/digital-asset-holdings?symbol=${fundId.toLowerCase()}&window=day&limit=${DAYS}`;
+      const records = toRecords(fundId, await request<FeedDay>(path, fundId, key, pause));
       if (!records.some((r) => r.status === 'reported')) throw new Error(`${SOURCE} has no balances for ${fundId}`);
       fetched.push(...records);
     } catch (error) {

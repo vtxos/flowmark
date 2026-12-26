@@ -1,7 +1,8 @@
 @font-face { font-family: 'Space Mono'; font-weight: 700; font-display: swap; src: url('/fonts/space-mono-700.woff2') format('woff2'); }
 @font-face { font-family: Inter; font-weight: 100 900; font-display: swap; src: url('/fonts/inter.woff2') format('woff2'); }
 
-/* The style of vtxos.com. Blue and red only ever mean accumulation and withdrawals. */
+/* The style of vtxos.com. Blue and red only ever mean accumulation and withdrawals, buying and selling, or a rise
+   and a fall. Blue alone fills the on-chain gauge that starts at zero, and black the index that blends all three. */
 :root {
   color-scheme: light dark;
   --display: 'Space Mono', ui-monospace, monospace;
@@ -29,6 +30,12 @@ body {
 
 header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 16px; }
 .brand { font-size: 22px; }
+nav { display: flex; margin-right: auto; font-size: 14px; }
+nav a, .inputs a { position: relative; }
+nav a { padding: 6px 14px; border-radius: 99px; text-decoration: none; }
+nav a::after, .inputs a::after { content: ''; position: absolute; inset: -6px 0; } /* Makes the link 44px high to the touch. */
+nav a:hover { text-decoration: underline; }
+nav [aria-current] { background: var(--ink); color: var(--surface); font-weight: 600; text-decoration: none; }
 .disclaimer { margin-bottom: 16px; color: var(--ink-2); font-size: 14px; }
 .badge { border: 1px solid var(--grid); border-radius: 99px; padding: 3px 12px; background: var(--surface); color: var(--ink-2); font-size: 13px; }
 
@@ -52,18 +59,23 @@ button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 99px; ba
 .gauge { display: grid; gap: 12px; justify-items: center; text-align: center; }
 .gauge p { max-width: 54ch; text-wrap: balance; }
 .gauge h2 { padding: 4px 12px; background: var(--ink); color: var(--surface); font-size: 19px; text-wrap: balance; }
+/* A longer verdict gets its background line by line. */
+.gauge .reading { padding: 0 12px; background: none; line-height: 1.6; }
+.reading span { padding: 4px 12px; background: var(--ink); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
 .dial { width: 100%; max-width: 460px; margin-top: 4px; }
 .dial svg { display: block; width: 100%; }
 .dial path { fill: none; stroke-width: 24; }
 .dial .track { stroke: var(--grid); }
 .dial .in { stroke: var(--blue); }
 .dial .out { stroke: var(--red); }
+.dial .ink { stroke: var(--ink); }
 .dial .centre { stroke: var(--ink); stroke-width: 2; }
 .dial .marks { stroke: var(--ink); stroke-width: 6; }
 .dial .gaps { stroke: #000; stroke-width: 26; } /* Black hides, because this one is part of the mask. */
 .dial .pointer { fill: var(--ink); stroke: var(--surface); stroke-width: 4; paint-order: stroke; }
 .dial text { fill: var(--ink-2); font-size: 13px; text-anchor: middle; }
 .dial .value { fill: var(--ink); font: 700 43px var(--display); letter-spacing: -0.01em; }
+.dial .of { font-size: 22px; }
 .dial .ends { display: flex; justify-content: space-between; max-width: none; color: var(--ink-2); font-size: 14px; }
 
 .stats { display: grid; }
@@ -73,6 +85,29 @@ button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 99px; ba
 .stats dd:not(.note) { font: 700 20px/1.3 var(--display); }
 .stats .note { line-height: 1.4; }
 .stats div:first-child dd:not(.note) { font-size: 26px; }
+
+/* The gauge of the index has a row for each of its three inputs beside it. */
+.blend { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); }
+.blend .dial { max-width: 400px; }
+.result { display: grid; gap: 6px; justify-items: center; align-content: center; min-height: 64px; }
+/* Room for the text, so that the rows don't move when the first answer arrives. */
+#week { min-height: 1lh; font-weight: 600; }
+.blend #sentence { min-height: 2lh; }
+.inputs section { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px 16px; padding: 20px 0; border-top: 1px solid var(--grid); }
+.inputs section:first-child { border-top: 0; }
+.inputs p { grid-column: 1 / -1; min-height: 1lh; font-size: 14px; text-wrap: pretty; }
+.inputs a::after { inset: -10px 0; }
+.inputs .score { grid-column: auto; color: var(--ink-2); text-align: right; }
+.inputs .score strong { margin-right: 6px; color: var(--ink); font: 700 20px/1.3 var(--display); }
+.inputs .dates { grid-column: auto; color: var(--ink-2); font-size: 13px; line-height: 1.4; text-align: right; text-wrap: balance; }
+.inputs .why { min-height: 0; color: var(--ink-2); }
+.inputs .why:empty, .inputs .value:empty:has(+ .why:not(:empty)) { display: none; }
+/* While a new period loads, what belongs to the old one keeps its place but can't be seen or read out. */
+.inputs [aria-busy='true'] p, #index[aria-busy='true'] :is(#week, #sentence), #older:has(~ * #index[aria-busy='true']) { visibility: hidden; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+.pair { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 0 16px; }
+.pair .stats { margin-bottom: 12px; }
 
 #dashboard { transition: opacity 0.15s; }
 #dashboard[aria-busy='true'] { opacity: 0.5; }
@@ -124,8 +159,15 @@ button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 99px; ba
 .tooltip strong { display: block; font-size: 16px; }
 .tooltip span { display: block; color: var(--ink-2); }
 
+.feeds { display: grid; margin: 0; padding: 0; list-style: none; }
+.feeds li { display: grid; grid-template-columns: 1fr auto; gap: 2px 24px; padding: 12px 0; border-top: 1px solid var(--grid); }
+.feeds small { color: var(--ink-2); font-size: 14px; text-wrap: pretty; }
+.feeds li > :nth-child(even) { text-align: right; }
+
 .prose { display: grid; gap: 10px; }
-.prose p { max-width: 70ch; }
+.prose p, .prose ul { max-width: 70ch; }
+.prose ul { margin: 0; padding-left: 20px; }
+.prose li + li { margin-top: 4px; }
 
 details.card { padding: 0; }
 summary { padding: 20px 24px; cursor: pointer; }
@@ -137,11 +179,35 @@ th:first-child, td:first-child { position: sticky; left: 0; padding-left: 0; bac
 th:first-child { z-index: 1; }
 th:last-child, td:last-child { text-align: left; }
 
+.components th, .components td { position: static; padding: 12px 0 12px 12px; text-align: right; }
+.components th:first-child { padding-left: 0; text-align: left; white-space: normal; }
+.components tbody th { color: var(--ink); font-weight: 600; }
+.components small { display: block; color: var(--ink-2); font-size: 13px; font-weight: 400; }
+.components em { display: inline-block; border-radius: 99px; padding: 1px 8px; background: var(--ink); color: var(--surface); font-size: 12px; font-style: normal; font-weight: 600; }
+.components tbody tr:last-child > * { border-bottom: 0; font-weight: 600; }
+
+@media (max-width: 960px) {
+  .blend { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 800px) {
+  nav { order: 1; width: 100%; } /* Name and date, then the links in a line of their own. */
+}
 @media (max-width: 720px) {
   body { padding: 16px 12px 32px; }
+  header { gap: 8px 4px; }
+  .brand { font-size: 20px; }
+  .badge { padding: 3px 8px; font-size: 12px; }
+  nav { justify-content: space-between; }
+  nav a { padding: 6px 10px; }
   .card { padding: 20px 16px; }
   .hero { grid-template-columns: minmax(0, 1fr); }
   .gauge .control { flex-direction: column; gap: 6px; }
+  .pair { grid-template-columns: minmax(0, 1fr); }
+  .inputs .dates { grid-column: 1 / -1; text-align: left; }
+  .inputs .segments { grid-column: 1 / -1; }
+  .components tr { display: grid; grid-template-columns: minmax(0, 1.3fr) repeat(3, minmax(0, 1fr)); }
+  .components th:first-child { grid-column: 1 / -1; border: 0; padding-bottom: 0; }
+  .components td, .components th:not(:first-child) { padding: 4px 0 12px 8px; }
   .control, .segments { width: 100%; }
   .segments label { flex: 1; min-width: 0; min-height: 44px; }
   .toolbar .control > span { flex: none; }
@@ -153,6 +219,7 @@ th:last-child, td:last-child { text-align: left; }
   .stats div:first-child dd:not(.note) { font-size: 20px; }
   summary { padding: 18px 16px; }
   .table { margin: 0 16px 16px; }
+  .feeds small { grid-column: 1 / -1; text-align: left !important; }
   table { font-size: 13px; }
   th, td { padding: 8px; }
 }

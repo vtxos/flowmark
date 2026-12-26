@@ -140,17 +140,17 @@ test('when every fund fails, saved balances stay as they were', async (t) => {
   assert.deepEqual([await stored('IBIT'), await countRows('fund_holdings')], [before, 33]);
 });
 
-test('the Worker’s weekly run saves the balances, logs one line and fails loudly', async (t) => {
+test('the Worker’s daily run saves the balances, logs one line and fails loudly', async (t) => {
   const log = t.mock.method(console, 'log', () => {});
-  const weekly = () => worker.scheduled({ cron: '0 6 * * MON', scheduledTime: 0, noRetry() {} } as ScheduledController, env);
+  const daily = () => worker.scheduled({ cron: '0 6 * * *', scheduledTime: 0, noRetry() {} } as ScheduledController, env);
   mockFeed(t, week, { fbtc: { ...week, '2026-12-15': 101 } });
-  await weekly();
+  await daily();
   assert.equal(await countRows('fund_holdings'), 33);
   assert.deepEqual(log.mock.calls.map((call) => call.arguments), [
     ['Saved 11 funds for 3 sessions, 2026-12-11 to 2026-12-15. Not reported yet: FBTC on 2026-12-15.'],
   ]);
   t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 500 }));
-  await assert.rejects(weekly(), /11 of 11 funds failed/);
+  await assert.rejects(daily(), /11 of 11 funds failed/);
 });
 
 test('the saved copy imports back to the same records', async (t) => {

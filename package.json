@@ -7,10 +7,15 @@
   },
   "scripts": {
     "dev": "wrangler dev",
+    "demo": "wrangler dev --port 8788 --var DEMO:1",
     "db:migrate": "wrangler d1 migrations apply DB --local",
     "seed": "node scripts/seed.ts",
     "seed:holdings": "node scripts/seed-holdings.ts",
     "fetch:holdings": "node scripts/fetch-holdings.ts",
+    "seed:futures": "node scripts/seed-futures.ts",
+    "fetch:futures": "node scripts/fetch-futures.ts",
+    "seed:transactions": "node scripts/seed-transactions.ts",
+    "fetch:transactions": "node scripts/fetch-transactions.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "wrangler types && tsc && tsc -p tsconfig.browser.json",
     "build": "npm run typecheck && wrangler deploy --dry-run --outdir dist"
