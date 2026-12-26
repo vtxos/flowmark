@@ -30,7 +30,7 @@ test('the acceptance example', () => {
   assert.equal(current.percentile, null);
   assert.deepEqual(current.unavailable.percentile, {
     code: 'insufficient_history',
-    detail: 'Needs 258 closes, and only 11 are available up to this session.',
+    detail: 'Needs at least 202 of the 252 earlier rates, and only 5 are available.',
   });
   assert.deepEqual(current.funds.map((f) => f.fundId), ['DEMO-A', 'DEMO-C', 'DEMO-B']);
   for (const [i, expected] of [-10, -10 / 9, 5 / 9].entries()) near(current.funds[i].contributionPp, expected);
@@ -42,7 +42,7 @@ for (const period of PERIODS) {
     demandRatePct: period + 1,
     previousDemandRatePct: 2 * period + 1,
     momentumPp: 2 * period + 1,
-    percentile: period + 253,
+    percentile: period + 203,
   };
   test(`${period}D: rate from ${needed.demandRatePct} closes, momentum from ${needed.momentumPp}, percentile from ${needed.percentile}`, () => {
     const { observations } = run(recordsFrom({ A: wander(300) }), period);
@@ -69,16 +69,22 @@ test('a new high ranks 100 and a new low ranks 0', () => {
   }
 });
 
-test('the percentile ranks each rate against only the 252 before it', () => {
+test('the percentile ranks each rate against only the 252 before it, or those of them that exist', () => {
+  const closes: (number | 'missing')[] = wander(600);
+  closes[100] = closes[400] = 'missing'; // Each blanks two rates: its own, and the one a period later.
   for (const period of PERIODS) {
-    const { observations } = run(recordsFrom({ A: wander(600) }), period);
+    const { observations } = run(recordsFrom({ A: closes }), period);
     const rates = observations.map((o) => o.demandRatePct);
-    observations.forEach(({ percentile }, i) => {
-      if (percentile === null) return;
-      const window = rates.slice(i - 252, i) as number[];
-      const rank = window.reduce((sum, r) => sum + (r < rates[i]! ? 1 : r === rates[i] ? 0.5 : 0), 0);
-      assert.equal(percentile, Math.round((rank / 252) * 100), `${period}D at close ${i + 1}`);
+    observations.forEach(({ percentile, earlierRates, demandRatePct: rate, unavailable }, i) => {
+      const window = rates.slice(Math.max(0, i - 252), i).filter((r) => r !== null);
+      assert.equal(earlierRates, window.length);
+      if (rate === null) return assert.deepEqual([percentile, unavailable.percentile], [null, unavailable.demandRatePct]);
+      if (window.length < 202) return assert.equal(percentile, null);
+      const rank = window.reduce((sum, r) => sum + (r < rate ? 1 : r === rate ? 0.5 : 0), 0);
+      assert.equal(percentile, Math.round((rank / window.length) * 100), `${period}D at close ${i + 1}`);
     });
+    // Once both of the first gap have left the 252.
+    assert.equal(observations.findIndex((o) => o.earlierRates === 252), 353 + period);
   }
 });
 
@@ -246,16 +252,24 @@ test('swapping one fund for another is a coverage change, even with the same num
   assert.match(current.unavailable.demandRatePct!.detail, /added NEW; closed OLD\.$/);
 });
 
-test('the percentile needs all 252 earlier rates', () => {
-  const closes: (number | 'missing')[] = wander(400);
-  closes[100] = 'missing'; // Blanks the rates at closes 101 and 106.
-  const { observations } = run(recordsFrom({ A: closes }));
-  assert.equal(observations[357].percentile, null);
-  assert.deepEqual(observations[357].unavailable.percentile, {
-    code: 'comparison_unavailable',
-    detail: '1 of the 252 earlier rates is unavailable.',
-  });
-  assert.equal(typeof observations[358].percentile, 'number');
+test('the percentile needs 80% of the 252 earlier rates', () => {
+  for (const [gaps, available] of [[25, 202], [26, 200]]) {
+    const closes: (number | 'missing')[] = wander(400);
+    for (let i = 0; i < gaps; i++) closes[150 + 9 * i] = 'missing'; // Each blanks two rates.
+    const { percentile, earlierRates, unavailable } = run(recordsFrom({ A: closes })).current;
+    assert.deepEqual([earlierRates, percentile === null], [available, available < 202]);
+    assert.deepEqual(unavailable.percentile, available < 202 ? { code: 'insufficient_history', detail: 'Needs at least 202 of the 252 earlier rates, and only 200 are available.' } : undefined);
+  }
+});
+
+test('the percentile only counts rates of the same funds', () => {
+  const { observations } = run(recordsFrom({ A: wander(500), NEW: [...Array(250).fill(undefined), ...wander(250, 5_000)] }));
+  assert.deepEqual([249, 250, 255, 256, 456, 457].map((i) => [observations[i].earlierRates, typeof observations[i].percentile]), [
+    [244, 'number'], [0, 'object'], [0, 'object'], [1, 'object'], [201, 'object'], [202, 'number'],
+  ]);
+  assert.equal(observations[256].unavailable.percentile!.detail, 'Needs at least 202 of the 252 earlier rates, and only 1 is available.');
+  const rates = observations.map((o) => o.demandRatePct!);
+  assert.equal(observations[457].percentile, Math.round((100 * rates.slice(255, 457).filter((rate) => rate < rates[457]).length) / 202));
 });
 
 test('dollar flows are summed over the period, or null when a session has none', () => {

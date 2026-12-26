@@ -1,7 +1,7 @@
 import { tradingSessions } from './calendar.ts';
-import { rankAmong, type Reason } from './series.ts';
+import { leastOf, rankAmong, type Reason } from './series.ts';
 
-/** Earlier rates each percentile is ranked against. */
+/** Earlier rates each percentile is ranked against, as far as they exist. */
 export const LOOKBACK = 252;
 /** Trading sessions a demand rate can span. */
 export const PERIODS = [1, 5, 20] as const;
@@ -57,6 +57,8 @@ export type Observation = Record<MetricName, number | null> & {
   date: string;
   sources: string[];
   coverage: Coverage;
+  /** How many earlier rates the percentile is ranked against. With fewer than `LOOKBACK`, it is provisional. */
+  earlierRates: number;
   /** Why each null metric has no value. */
   unavailable: Partial<Record<MetricName, Reason>>;
 };
@@ -196,16 +198,35 @@ const ratesFrom = (closes: readonly Close[], changes: readonly Metric[], period:
   });
 
 /**
- * Only the demand rates, for the Bitcoin Demand Index. `compare` gives the change in satoshis between two closes, or
- * why they can't be compared.
+ * Finds what the rate at position `i` is ranked against: the known ones among the `LOOKBACK` before it, as far back as the
+ * covered funds stay the same. The position can also be that of a session that hasn't arrived yet.
  */
+function earlierRates(closes: readonly Close[], rates: readonly Metric[]): (i: number) => number[] {
+  const found: number[] = [];
+  /** How many of them come before each session, and how many of those before the last change of funds. */
+  const [before, outdated]: number[][] = [[], []];
+  let funds: string | undefined;
+  let changed = 0;
+  closes.forEach((close, i) => {
+    if (close.total.value !== null && close.funds !== funds) [funds, changed] = [close.funds, found.length];
+    [before[i], outdated[i]] = [found.length, changed];
+    const { value } = rates[i];
+    if (value !== null) found.push(value);
+  });
+  before.push(found.length);
+  outdated.push(changed);
+  const at = (i: number) => Math.max(0, Math.min(i, closes.length));
+  return (i) => found.slice(Math.max(outdated[at(i)], before[at(i - LOOKBACK)]), before[at(i)]);
+}
+
+/** Only the demand rates, and what each is ranked against, for the Bitcoin Demand Index. */
 export function demandRates(rows: readonly SessionRow[], period: Period) {
   const closes = closesFrom(rows);
-  const plain = (metric: Metric) => (metric.value === null ? metric.reason : metric.value);
+  const rates = ratesFrom(closes, changesOver(closes, period), period);
   return {
     dates: closes.map(({ date }) => date),
-    rates: ratesFrom(closes, changesOver(closes, period), period).map(plain),
-    compare: (opening: number, closing: number) => plain(change(closes[opening], closes[closing])),
+    rates: rates.map((rate) => (rate.value === null ? rate.reason : rate.value)),
+    earlier: earlierRates(closes, rates),
   };
 }
 
@@ -276,16 +297,13 @@ export function analyse(
     if (previous.value === null) return previous;
     return rate.value === null ? rate : known(rate.value - previous.value);
   });
-  const values = rates.map(({ value }) => value);
+  const history = earlierRates(closes, rates);
+  const earlier = rates.map((_, i) => history(i));
   const percentiles = rates.map((rate, i): Metric => {
-    if (i < LOOKBACK + period) return tooShort(LOOKBACK + period + 1, i);
     if (rate.value === null) return rate;
-    const earlier = values.slice(i - LOOKBACK, i);
-    if (earlier.includes(null)) {
-      const gaps = earlier.filter((value) => value === null).length;
-      return unknown('comparison_unavailable', `${gaps} of the ${LOOKBACK} earlier rates ${gaps === 1 ? 'is' : 'are'} unavailable.`);
-    }
-    return known(Math.round(rankAmong(rate.value, earlier as number[])));
+    const [least, { length }] = [leastOf(LOOKBACK), earlier[i]];
+    if (length >= least) return known(Math.round(rankAmong(rate.value, earlier[i])));
+    return unknown('insufficient_history', `Needs at least ${least} of the ${LOOKBACK} earlier rates, and only ${length} ${length === 1 ? 'is' : 'are'} available.`);
   });
   const usdOver = (span: number, i: number): Metric => {
     if (i < span - 1) return tooShort(span, i);
@@ -317,7 +335,7 @@ export function analyse(
       values[name] = metric.value;
       if (metric.value === null) unavailable[name] = metric.reason;
     }
-    return { date, sources: (JSON.parse(sources) as string[]).sort(), coverage, ...values, unavailable };
+    return { date, sources: (JSON.parse(sources) as string[]).sort(), coverage, ...values, earlierRates: earlier[i].length, unavailable };
   });
 
   const t = closes.findLastIndex((close) => close.total.value !== null);

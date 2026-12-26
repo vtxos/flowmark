@@ -19,9 +19,9 @@ export function demoIndex(periods: Periods): DemandIndex {
   const week = (friday: string) =>
     Object.fromEntries(
       NAMES.map((name) => {
-        const { needed, ...window } = windowOf(name, periods[name], friday);
+        const { full, ...window } = windowOf(name, periods[name], friday);
         const [score, previousScore, value] = EXAMPLE[name][periods[name]];
-        return [name, { ...window, history: { available: needed, needed }, sources: ['Invented example'], value, score: friday === WEEK_ENDING ? score : previousScore }];
+        return [name, { ...window, history: { available: full, full }, sources: ['Invented example'], value, score: friday === WEEK_ENDING ? score : previousScore }];
       }),
     ) as Week;
   return { dataMode: 'demo', ...compose(periods, WEEK_ENDING, week(WEEK_ENDING), week(PREVIOUS)), newestWeek: null };

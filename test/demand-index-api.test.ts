@@ -53,12 +53,12 @@ test('the endpoint answers for all 27 combinations with the readings of the othe
   const on = <Day extends { date: string }>(page: { observations: Day[] } | undefined, date: string) => page!.observations.find((day) => day.date === date)!;
   for (const periods of ALL_PERIODS) {
     const answer = await getIndex(queryOf(periods));
-    assert.deepEqual([answer.dataMode, answer.methodologyVersion, answer.periods, answer.weekEnding, answer.previousWeekEnding, answer.newestWeek], ['real', 1, periods, '2026-12-18', '2026-12-11', null]);
+    assert.deepEqual([answer.dataMode, answer.methodologyVersion, answer.periods, answer.weekEnding, answer.previousWeekEnding, answer.newestWeek], ['real', 2, periods, '2026-12-18', '2026-12-11', null]);
     const [etf, taker, onchain] = answer.inputs;
     assert.deepEqual(answer.inputs.map((input) => [input.name, input.weight, input.sources]), [['etf', 1 / 3, ['Test balances']], ['futures', 1 / 3, ['Test futures']], ['onchain', 1 / 3, ['Test chain']]]);
     // The ETF page rounds its percentile to whole numbers. The other two scores and all three readings are the same numbers.
     const session = on(etfPage.get(periods.etf), etf.endDate);
-    assert.deepEqual([etf.value, Math.round(etf.score!)], [session.demandRatePct, session.percentile]);
+    assert.deepEqual([etf.value, Math.round(etf.score!), etf.history], [session.demandRatePct, session.percentile, { available: session.earlierRates, full: 252 }]);
     assert.equal(taker.value, on(futuresPage.get(periods.futures), taker.endDate).imbalancePct);
     assert.deepEqual([onchain.value, onchain.score], Array(2).fill(on(onchainPage.get(periods.onchain), onchain.endDate).score));
     assert.equal(onchain.previousScore, on(onchainPage.get(periods.onchain), '2026-12-11').score);
@@ -222,7 +222,7 @@ test('new ETF balances complete the newest week, which the older one gives way t
   const older = await getIndex();
   assert.deepEqual([older.weekEnding, typeof older.score, older.newestWeek], [
     '2026-12-11', 'number',
-    { weekEnding: '2026-12-18', unavailable: { code: 'missing_score', detail: 'ETF history available for 257 of 258 sessions. Still waiting for the ETF balances of 2026-12-18.' } },
+    { weekEnding: '2026-12-18', unavailable: { code: 'missing_score', detail: 'Still waiting for the ETF balances of 2026-12-18.' } },
   ]);
   await seedHoldings(env.DB, readFileSync('fixtures/synthetic-holdings.csv', 'utf8').replaceAll('Synthetic demo data', 'Test balances'));
   const newest = await getIndex();

@@ -28,6 +28,15 @@ const btcChange = (n) => `${signedCoins(n)} BTC`;
  */
 const reason = (o, metric) => explain(o.unavailable[metric]);
 
+const LOOKBACK = 252; // As in src/demand.ts.
+/** Whether the percentile still lacks a part of the rates it is ranked against. @param {Observation} o */
+const isProvisional = ({ percentile, earlierRates }) => percentile !== null && earlierRates < LOOKBACK;
+/** @param {Observation} o */
+const earlier = ({ earlierRates }) => `${earlierRates} of ${LOOKBACK} earlier rates`;
+const ordinals = new Intl.PluralRules('en-US', { type: 'ordinal' });
+/** @param {number} n */
+const nth = (n) => `${n}${{ one: 'st', two: 'nd', few: 'rd' }[/** @type {string} */ (ordinals.select(n))] ?? 'th'}`;
+
 /** @param {Observation} o */
 const coverage = ({ coverage: { reported, missing, added, closed } }) =>
   [
@@ -49,8 +58,8 @@ const CHARTS = [
   },
   {
     metric: 'percentile', form: 'line', title: 'Historical percentile', baseline: 50, ticks: [0, 25, 50, 75, 100],
-    sub: () => 'Each demand rate ranked against the 252 before it. The dashed line is the median.',
-    format: (n) => `${n} of 100`, tick: short,
+    sub: () => 'Each demand rate ranked against the 252 before it, or at least 202 of them. The dashed line is the median.',
+    format: nth, tick: short, note: (o) => (isProvisional(o) ? `Provisional, among ${earlier(o)}` : ''),
   },
   {
     metric: 'totalHoldingsBtc', form: 'line', title: 'Total holdings',
@@ -105,7 +114,9 @@ function renderGauge(now) {
     [`Estimated ${period}-session net flow`, ...stat('estimatedNetFlowBtc', btcChange)],
     ['Total holdings', ...stat('totalHoldingsBtc', btc)],
     ['Momentum', ...stat('momentumPp', points, `The rate one period earlier was ${percent(previous ?? 0)}`)],
-    ['Historical percentile', ...stat('percentile', (n) => `${n} of 100`, 'Ranked against the 252 rates before it')],
+    ['Historical percentile', ...(isProvisional(now)
+      ? stat('percentile', (n) => `${nth(n)} · provisional`, `Among ${earlier(now)}`)
+      : stat('percentile', nth, 'Ranked against the 252 rates before it'))],
     ['Latest complete session', day(now.date), coverage(now)],
   ]);
 }
@@ -163,7 +174,7 @@ function renderRange() {
     ['Session', (o) => day(o.date)],
     ['Demand rate', cell('demandRatePct', percent)],
     ['Momentum', cell('momentumPp', points)],
-    ['Percentile', cell('percentile', String)],
+    ['Percentile', (o) => `${cell('percentile', String)(o)}${isProvisional(o) ? ', provisional' : ''}`],
     ['Total holdings', cell('totalHoldingsBtc', btc)],
     ['Estimated daily change', cell('estimatedDailyChangeBtc', btcChange)],
     [`Estimated ${period}-session net flow`, cell('estimatedNetFlowBtc', btcChange)],

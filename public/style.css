@@ -91,6 +91,7 @@ button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 99px; ba
 .blend .dial { max-width: 400px; }
 .result { display: grid; gap: 6px; justify-items: center; align-content: center; min-height: 64px; }
 /* Room for the text, so that the rows don't move when the first answer arrives. */
+#provisional { min-height: 2lh; font-size: 14px; }
 #week { min-height: 1lh; font-weight: 600; }
 .blend #sentence { min-height: 2lh; }
 .inputs section { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 8px 16px; padding: 20px 0; border-top: 1px solid var(--grid); }
@@ -103,7 +104,7 @@ button { min-height: 44px; padding: 8px 24px; border: 0; border-radius: 99px; ba
 .inputs .why { min-height: 0; color: var(--ink-2); }
 .inputs .why:empty, .inputs .value:empty:has(+ .why:not(:empty)) { display: none; }
 /* While a new period loads, what belongs to the old one keeps its place but can't be seen or read out. */
-.inputs [aria-busy='true'] p, #index[aria-busy='true'] :is(#week, #sentence), #older:has(~ * #index[aria-busy='true']) { visibility: hidden; }
+.inputs [aria-busy='true'] p, #index[aria-busy='true'] :is(#provisional, #week, #sentence), #older:has(~ * #index[aria-busy='true']) { visibility: hidden; }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .pair { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr); gap: 0 16px; }

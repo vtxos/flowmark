@@ -57,6 +57,7 @@
           <p class="ends"><span>Very low</span><span>Very high</span></p>
         </div>
         <div class="result" id="result" role="status">Calculating…</div>
+        <p id="provisional"></p>
         <p id="week" aria-live="polite"></p>
         <p id="sentence"></p>
         <button type="button" id="retry" hidden>Try again</button>
@@ -105,6 +106,7 @@
     <section class="card prose" aria-labelledby="about-title">
       <h2 id="about-title">How it works</h2>
       <p>The index is the average of three scores, each with a weight of ⅓. A score ranks a reading among those before it: 0 is below all of them, 100 is above all of them, and 50 is the midpoint.</p>
+      <p>While part of their history is missing, the ETF and futures scores rank a reading among the values there are, and the index is provisional. Each of the two needs at least 80% of its history, and the on-chain score needs all of it. Missing days are never filled in.</p>
       <p>An index of 70 is a blend of three scores. It doesn’t mean that demand grew by 70% or that the whole market is at its 70th percentile, and it doesn’t forecast Bitcoin’s price.</p>
       <ul>
         <li><strong>Spot ETFs.</strong> The change in what U.S. spot Bitcoin ETFs hold, in percent of what they held when the period began. It is ranked against the 252 rates before it. <span id="etf-source"></span></li>
@@ -113,7 +115,7 @@
       </ul>
       <p>Every score is relative. A small outflow can score high after a year of larger ones, so each reading keeps its sign. Congestion can come from slower block production, and futures buying can include traders who close short positions.</p>
       <p>A week ends when Friday is over in UTC, and for ETFs with their last trading session by then. The week before is compared over the same three periods. The other pages show their newest day, so their readings can differ.</p>
-      <p>The labels are provisional: very low below 20, low from 20, typical from 40, high from 60 and very high from 80. Corporate treasuries, spot trading, miners, open interest, funding and price changes are left out. All figures are rounded. This is version <span id="version"></span> of the method.</p>
+      <p>The labels are a first choice: very low below 20, low from 20, typical from 40, high from 60 and very high from 80. Corporate treasuries, spot trading, miners, open interest, funding and price changes are left out. All figures are rounded. This is version <span id="version"></span> of the method.</p>
     </section>
   </main>
 </body>

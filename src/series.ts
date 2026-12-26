@@ -11,7 +11,6 @@ export interface Reason {
     | 'missing_report'
     | 'coverage_changed'
     | 'zero_opening_balance'
-    | 'comparison_unavailable'
     | 'missing_usd_flow'
     | 'missing_input'
     | 'no_volume'
@@ -46,6 +45,9 @@ export function rankAmong(value: number, others: readonly number[]): number {
   }
   return (100 * (lower + 0.5 * tied)) / others.length;
 }
+
+/** Earlier values that a rank needs at least: 80% of a full history. With fewer than all of them, it is provisional. */
+export const leastOf = (full: number): number => Math.ceil((4 * full) / 5);
 
 /** One entry per UTC day from the first stored one to the last, so that a missing day stays a gap. */
 export function everyDay<Day extends { date: string }>(stored: readonly Day[], gap: Omit<Day, 'date'>): Day[] {

@@ -4,11 +4,11 @@
 
 import { belowBorder, byId, day, dayRange, drawScore, explain, formatter, html, inPoints, percent, selected, signed, wholeDay } from './common.js';
 
-/** @type {Record<InputName, { name: string, days: string, read: (value: number) => string, of: string }>} */
+/** @type {Record<InputName, { name: string, days: string, history: string, read: (value: number) => string, of: string }>} */
 const ROWS = {
-  etf: { name: 'ETFs', days: 'U.S. trading session', read: percent, of: 'of BTC holdings' },
-  futures: { name: 'futures', days: 'day', read: percent, of: 'taker imbalance' },
-  onchain: { name: 'on-chain settlement', days: 'day', read: (value) => outOf100(belowBorder(value)), of: 'settlement pressure' },
+  etf: { name: 'ETFs', days: 'U.S. trading session', history: 'ETF sessions', read: percent, of: 'of BTC holdings' },
+  futures: { name: 'futures', days: 'day', history: 'futures days', read: percent, of: 'taker imbalance' },
+  onchain: { name: 'on-chain settlement', days: 'day', history: 'on-chain days', read: (value) => outOf100(belowBorder(value)), of: 'settlement pressure' },
 };
 const NAMES = /** @type {InputName[]} */ (Object.keys(ROWS));
 
@@ -26,6 +26,12 @@ const unseen = (/** @type {string} */ text) => html('span', { className: 'unseen
 /** @param {DemandIndex} data */
 function drawIndex({ weekEnding, score, label, previousScore, change: moved, unavailable, inputs }) {
   const sinceLastWeek = moved === null ? 'Weekly change unavailable' : `${inPoints(change(moved))} since last week`;
+  const partial = inputs.filter(({ score, history }) => score !== null && history.available < history.full);
+  byId('provisional').hidden = !partial.length;
+  if (partial.length) {
+    const histories = partial.map(({ name, history }) => `${history.available} of ${history.full} ${ROWS[name].history}`);
+    byId('provisional').replaceChildren(html('strong', {}, 'Provisional:'), ` compared with ${list.format(histories)}.`);
+  }
   byId('week').textContent = `Week ending Friday, ${wholeDay(weekEnding)}`;
   if (score === null) {
     const missing = inputs.filter((input) => input.score === null).map(({ name }) => ROWS[name].name.replace('ETFs', 'ETF'));
@@ -34,8 +40,9 @@ function drawIndex({ weekEnding, score, label, previousScore, change: moved, una
     byId('sentence').textContent = `The index needs all three scores. The ${list.format(missing)} score${missing.length === 1 ? ' is' : 's are'} unavailable.`;
     return;
   }
-  drawScore(score, number(score), `Bitcoin Demand Index: ${number(score)} / 100 · ${label} · ${sinceLastWeek}`);
-  byId('result').replaceChildren(unseen(`${number(score)} / 100 · `), html('h2', {}, label ?? ''), unseen(' · '), html('span', {}, sinceLastWeek));
+  const mark = partial.length ? ' · Provisional' : '';
+  drawScore(score, number(score), `Bitcoin Demand Index: ${number(score)} / 100 · ${label} · ${sinceLastWeek}${mark}`);
+  byId('result').replaceChildren(unseen(`${number(score)} / 100 · `), html('h2', {}, label ?? ''), unseen(' · '), html('span', {}, sinceLastWeek), unseen(mark));
   byId('sentence').textContent = previousScore === null
     ? `For the week before: ${explain(unavailable.previousScore)}`
     : `It was ${number(previousScore)} the week before. ${list.format(
@@ -113,6 +120,7 @@ async function load() {
     drawScore(null, '—', 'Bitcoin Demand Index: unavailable');
     byId('result').replaceChildren(html('h2', {}, 'Index unavailable'));
     byId('week').textContent = '';
+    byId('provisional').hidden = true;
     byId('older').hidden = true;
     byId('sentence').textContent = `It couldn’t be loaded. ${error instanceof Error ? error.message : error}`;
     byId('retry').hidden = false;

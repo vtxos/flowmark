@@ -1,14 +1,14 @@
 import { calendarDays, tradingSessions } from './calendar.ts';
 import { demandRates, interpret, LOOKBACK, type Period as MarketPeriod, type SessionRow } from './demand.ts';
 import { takerFlows, type FuturesDay } from './futures.ts';
-import { combine, fill, rankAmong, unknown, type Metric, type Reason } from './series.ts';
+import { combine, fill, leastOf, rankAmong, unknown, type Metric, type Reason } from './series.ts';
 import { analyseTransactions, labelOf as pressureOf, METHOD, type Period as OnchainPeriod, type TransactionsDay } from './transactions.ts';
 
 /**
  * The version of the method: which scores count, how much, what each is ranked against, and the labels. Raise it with
  * each change, also with one to a calculation that gives a score.
  */
-export const VERSION = 1;
+export const VERSION = 2;
 
 /** The period of each input, in trading sessions for ETFs and in completed UTC days for the others. */
 export interface Periods {
@@ -18,21 +18,21 @@ export interface Periods {
 }
 export type InputName = keyof Periods;
 
-/** Earlier imbalances that each one is ranked against. */
+/** Earlier imbalances that each one is ranked against, as far as they exist. */
 const FUTURES_LOOKBACK = 365;
 
-/** `before` is how many sessions or days a score needs besides its own period. */
+/** `full` is how many earlier values a score is ranked against, and `least` how many of them must exist. */
 const INPUTS = {
   etf: {
-    title: 'ETF', data: 'ETF balances', unit: 'percent of opening BTC holdings', per: 'sessions', calendar: tradingSessions, before: LOOKBACK + 1,
+    title: 'ETF', data: 'ETF balances', unit: 'percent of opening BTC holdings', per: 'sessions', calendar: tradingSessions, full: LOOKBACK, least: leastOf(LOOKBACK),
     describe: (rate: number) => interpret(rate, null),
   },
   futures: {
-    title: 'Futures', data: 'taker volumes', unit: 'percent of taker volume', per: 'days', calendar: calendarDays, before: FUTURES_LOOKBACK,
+    title: 'Futures', data: 'taker volumes', unit: 'percent of taker volume', per: 'days', calendar: calendarDays, full: FUTURES_LOOKBACK, least: leastOf(FUTURES_LOOKBACK),
     describe: (imbalance: number) => (imbalance > 0 ? 'Buying pressure' : imbalance < 0 ? 'Selling pressure' : 'Balanced'),
   },
   onchain: {
-    title: 'On-chain', data: 'on-chain data', unit: 'index points', per: 'days', calendar: calendarDays, before: METHOD.referenceDays,
+    title: 'On-chain', data: 'on-chain data', unit: 'index points', per: 'days', calendar: calendarDays, full: METHOD.referenceDays, least: METHOD.referenceDays,
     describe: pressureOf,
   },
 };
@@ -56,8 +56,8 @@ export interface Reading {
   /** First and last session or day of its period. */
   startDate: string;
   endDate: string;
-  /** Sessions or days that the score needs, and how many of them are complete. */
-  history: { available: number; needed: number };
+  /** How many earlier values the score is ranked against, and how many a full history has. With fewer, it is provisional. */
+  history: { available: number; full: number };
   sources: string[];
   value: Metric;
   score: Metric;
@@ -66,9 +66,9 @@ export type Week = Record<InputName, Reading>;
 
 /** The part of a reading that only depends on the calendar. After a market holiday, the ETFs' last session is before Friday. */
 export function windowOf(name: InputName, period: number, friday: string) {
-  const { calendar, before } = INPUTS[name];
+  const { calendar, full } = INPUTS[name];
   const dates = calendar(shift(friday, -2 * period - 5), friday).slice(-period); // Leaves room for weekends and holidays.
-  return { startDate: dates[0], endDate: dates[dates.length - 1], needed: before + period };
+  return { startDate: dates[0], endDate: dates[dates.length - 1], full };
 }
 
 const PARTS = ['value', 'score', 'previousScore', 'pointsChange'] as const;
@@ -157,114 +157,81 @@ export interface StoredInputs {
 }
 
 /**
- * One input at one period, with one position for each session or day from the first stored one to the last. A value or
- * score depends only on that position and earlier ones, so nothing after a Friday can change its week.
+ * One input at one period, with one position for each session or day from the first stored one to the last. What it tells
+ * about a position depends only on that one and earlier ones, so nothing after a Friday can change its week.
  */
 interface Series {
   /** The newest stored date. */
   last: string | undefined;
   indexOf(date: string): number;
   value(i: number): Metric | undefined;
-  /** Only asked for when the history is long enough. A gap in it leaves no score. */
+  /** How many of the earlier values that a full history has exist. */
+  available(i: number): number;
+  /** Only asked for when there is a value and enough earlier ones. */
   score(i: number): Metric;
-  /** Tells why a session or day can't be part of the history up to `end`, or null if it can. */
-  faults(end: number): (i: number) => Reason | null;
 }
 
-/** Ranks a value among the `count` just before it. One that couldn't be worked out, for example without any volume, leaves no rank. */
-function rankOf(values: readonly Metric[], i: number, count: number): Metric {
-  const window = values.slice(i - count, i + 1);
-  return window.findLast((value) => typeof value !== 'number') ?? rankAmong(window.pop() as number, window as number[]);
-}
+/** The score is the rank of a value among the earlier ones. */
+const ranked = (values: readonly Metric[], earlier: (i: number) => number[]): Pick<Series, 'value' | 'available' | 'score'> => ({
+  value: (i) => values[i],
+  available: (i) => earlier(i).length,
+  score: (i) => rankAmong(values[i] as number, earlier(i)),
+});
 
 function etfSeries(rows: readonly SessionRow[], period: MarketPeriod): Series {
-  const { dates, rates, compare } = demandRates(rows, period);
-  const why = (opening: number, closing: number) => {
-    const change = compare(opening, closing);
-    return typeof change === 'number' ? null : change;
-  };
-  return {
-    last: dates.at(-1),
-    indexOf: (date) => dates.indexOf(date),
-    value: (i) => rates[i],
-    score: (i) => rankOf(rates, i, LOOKBACK),
-    // The rates need the same funds throughout, so a session counts if it can be compared with the newest complete one.
-    faults(end) {
-      let newest = end;
-      while (newest >= 0 && why(newest, newest)) newest--;
-      return (i) => why(i, newest < 0 ? i : newest);
-    },
-  };
+  const { dates, rates, earlier } = demandRates(rows, period);
+  return { last: dates.at(-1), indexOf: (date) => dates.indexOf(date), ...ranked(rates, earlier) };
 }
 
-/** What the two inputs with one row per UTC day share. */
-const dailySeries = <Row extends { date: string }>(rows: readonly Row[], isComplete: (row: Row) => boolean, missing: string): Omit<Series, 'value' | 'score'> => ({
+/** Where a UTC day is, counted from the first stored one. */
+const daily = (rows: readonly { date: string }[]): Pick<Series, 'last' | 'indexOf'> => ({
   last: rows.at(-1)?.date,
   indexOf: (date) => (Date.parse(date) - Date.parse(rows[0].date)) / DAY,
-  faults() {
-    const complete = new Set(rows.filter(isComplete).map(({ date }) => (Date.parse(date) - Date.parse(rows[0].date)) / DAY));
-    return (i) => (complete.has(i) ? null : unknown('missing_input', `No ${missing} for ${shift(rows[0].date, i)}.`));
-  },
 });
+/** The `count` entries before position `i`, or as many as there are. */
+const before = <Entry>(entries: readonly Entry[], i: number, count: number): Entry[] => entries.slice(Math.max(0, i - count), Math.max(0, i));
 
 function futuresSeries(rows: readonly FuturesDay[], period: MarketPeriod): Series {
   const { imbalancePct } = takerFlows(rows, period).flows;
-  return {
-    ...dailySeries(rows, ({ takerBuyUsd, takerSellUsd }) => takerBuyUsd !== null && takerSellUsd !== null, 'taker volume'),
-    value: (i) => imbalancePct[i],
-    score: (i) => rankOf(imbalancePct, i, FUTURES_LOOKBACK),
-  };
+  return { ...daily(rows), ...ranked(imbalancePct, (i) => before(imbalancePct, i, FUTURES_LOOKBACK).filter((value) => typeof value === 'number')) };
 }
 
 function onchainSeries(rows: readonly TransactionsDay[], period: OnchainPeriod): Series {
-  const days = dailySeries(rows, (day) => !Object.values(day).includes(null), 'complete on-chain data');
+  const days = daily(rows);
+  /** How many complete days in a row end on each day. */
+  const streaks: number[] = [];
+  for (const row of rows) {
+    const i = days.indexOf(row.date);
+    streaks[i] = Object.values(row).includes(null) ? 0 : (streaks[i - 1] ?? 0) + 1;
+  }
   // The newest day is at most six days after a finished Friday, and the oldest week that can be needed ends five weeks before it.
   const { observations } = analyseTransactions(rows, period, 42);
+  // This index has ranked its own measures already. They need every earlier value.
   const score = (i: number) => {
     const day = observations[i - days.indexOf(observations[0].date)];
     return day && (day.score ?? day.unavailable.score!);
   };
-  return { ...days, value: score, score };
-}
-
-/** Where the period that ends in one week lies in a series, and its score if the series allows one. */
-function locate(name: InputName, series: Series, period: number, friday: string) {
-  const window = windowOf(name, period, friday);
-  /** Sessions or days up to the end of the period that haven't arrived. */
-  const late = series.last ? Math.max(0, INPUTS[name].calendar(series.last, window.endDate).length - 1) : 0;
-  const newest = series.last ? series.indexOf(late ? series.last : window.endDate) : -1;
-  const score = !late && newest >= window.needed - 1 ? series.score(newest) : null;
-  return { ...window, late, newest, score };
+  return { ...days, value: score, available: (i) => before(streaks, i, METHOD.referenceDays).filter((streak) => streak >= period).length, score };
 }
 
 /** One input for the week that ends on a Friday. */
 function read(name: InputName, series: Series, period: number, friday: string, { dataset, sources }: Stored<unknown>): Reading {
-  const { title, data, per } = INPUTS[name];
-  const { startDate, endDate, needed, late, newest, score } = locate(name, series, period, friday);
-  const reading = (available: number, value: Metric, score: Metric) =>
-    ({ startDate, endDate, history: { available, needed }, sources: series.last ? sources : [], value, score });
-  if (typeof score === 'number') return reading(needed, series.value(newest)!, score);
-
-  // Without a score, count what is there and find the newest gap.
-  let cause: Reason | undefined;
-  if (late) cause = unknown('not_arrived', `Still waiting for the ${data} of ${endDate}.`);
-  else if (!series.last) cause = dataset ? unknown('demo_data', 'Only demo data is loaded, and it never mixes with real data.') : unknown('no_data', `No ${data} loaded.`);
-  const value = cause ?? series.value(newest);
-  let available = 0;
-  if (series.last) {
-    const why = series.faults(newest);
-    for (let i = newest; i >= 0 && i > newest + late - needed; i--) {
-      const fault = why(i);
-      if (fault) cause ??= fault;
-      else available++;
-    }
+  const { title, data, per, calendar, full, least } = INPUTS[name];
+  const { startDate, endDate } = windowOf(name, period, friday);
+  const { last } = series;
+  const reading = (available: number, value: Metric, score: Metric): Reading => ({ startDate, endDate, history: { available, full }, sources: last ? sources : [], value, score });
+  if (!last) {
+    const reason = dataset ? unknown('demo_data', 'Only demo data is loaded, and it never mixes with real data.') : unknown('no_data', `No ${data} loaded.`);
+    return reading(0, reason, reason);
   }
-  // A complete history without a score has a period that nothing could be divided by, and the score says so.
-  const reason =
-    available === needed && score
-      ? score
-      : unknown(cause?.code ?? 'insufficient_history', `${title} history available for ${available} of ${needed} ${per}.${cause ? ` ${cause.detail}` : ''}`);
-  return reading(available, value ?? reason, reason);
+  /** Sessions or days up to the end of the period that haven't arrived. */
+  const late = Math.max(0, calendar(last, endDate).length - 1);
+  const end = late ? series.indexOf(last) + late : series.indexOf(endDate);
+  const available = series.available(end);
+  const tooShort = unknown('insufficient_history', `${title} history available for ${available} of ${full} ${per}, and ${least < full ? `at least ${least}` : 'all'} are needed.`);
+  const value = late ? unknown('not_arrived', `Still waiting for the ${data} of ${endDate}.`) : (series.value(end) ?? tooShort);
+  if (!late && available < least) return reading(available, value, tooShort);
+  return reading(available, value, typeof value === 'number' ? series.score(end) : value);
 }
 
 /**
@@ -279,14 +246,9 @@ export function analyseDemandIndex(stored: StoredInputs, periods: Periods, frida
     futures: futuresSeries(real(stored.futures), periods.futures),
     onchain: onchainSeries(real(stored.onchain), periods.onchain),
   };
-  const isComplete = (back: number) =>
-    NAMES.every((name) => {
-      const { score } = locate(name, series[name], periods[name], shift(friday, -7 * back));
-      return score !== null && typeof checked(score) === 'number';
-    });
-  const shown = [0, 1, 2, 3, 4].find(isComplete) ?? 0;
   const week = (back: number) =>
     Object.fromEntries(NAMES.map((name) => [name, read(name, series[name], periods[name], shift(friday, -7 * back), stored[name])])) as Week;
+  const shown = [0, 1, 2, 3, 4].find((back) => typeof indexOf(week(back)) === 'number') ?? 0;
   return {
     dataMode: 'real',
     ...compose(periods, shift(friday, -7 * shown), week(shown), week(shown + 1)),

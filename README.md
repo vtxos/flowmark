@@ -187,13 +187,13 @@ npx wrangler d1 execute DB --local --command "DELETE FROM fund_holdings"
 | Estimated net flow | `H[t] − H[t−p]` | 6 |
 | Demand rate `D[t]` | `100 × (H[t] − H[t−p]) / H[t−p]` | 6 |
 | Momentum | `D[t] − D[t−p]`, in percentage points | 11 |
-| Percentile | Rank of `D[t]` among the 252 rates just before it, with ties counting half | 258 |
+| Percentile | Rank of `D[t]` among the 252 rates just before it, with ties counting half | 208, or 258 for all 252 rates |
 | Fund contribution | `100 × fund's BTC change / H[t−p]`, in percentage points | 6 |
 | Fund's own change | `100 × fund's BTC change / fund's BTC at t−p` | 6 |
 
 The gauge uses the latest session in which every expected fund reported. A comparison needs the same funds at both ends, so a launch or closure leaves the rate blank until both closes cover the same funds.
 
-The percentile needs all 252 earlier rates. One missing report, launch or closure therefore leaves it blank for about a year of sessions. Filling in the missing balance restores it.
+The percentile needs at least 80% of the 252 earlier rates, which is 202. While some are missing, it is provisional: the rate is ranked among the others, and the page says how many there are. Each missing report leaves out two rates, until the balance is filled in. Only rates of the same funds count, so a launch or closure leaves the percentile blank for about ten months.
 
 A change in holdings is only an estimate of flow, because fees and operational transfers move balances too. The gauge describes what the ETFs hold. It can't show why investors buy or sell, or measure total demand for bitcoin.
 
@@ -264,9 +264,9 @@ The Bitcoin Demand Index runs from 0 to 100. For each week it averages three sco
 
 | Score | What it takes from its page | Period | How it gets a score | History needed |
 |---|---|---|---|---|
-| ETFs `A` | Demand rate | 1, **5** or 20 sessions | Ranked among the 252 rates before it | 252 + period + 1 closes, so 258 at 5D |
-| Futures `F` | Taker imbalance | 1, **5** or 20 days | Ranked among the 365 values before it | 365 + period days, so 370 at 5D |
-| On-chain `T` | Transactional Demand Index | 1, **7** or 30 days | Counts as it is | 365 + period days, so 372 at 7D |
+| ETFs `A` | Demand rate | 1, **5** or 20 sessions | Ranked among the 252 rates before it | At least 202 of these rates. That takes 208 closes at 5D, and all of them take 258 |
+| Futures `F` | Taker imbalance | 1, **5** or 20 days | Ranked among the 365 values before it | At least 292 of these values. That takes 297 days at 5D, and all of them take 370 |
+| On-chain `T` | Transactional Demand Index | 1, **7** or 30 days | Counts as it is | Everything that index needs, which is 372 days in a row at 7D |
 
 | Result | Formula |
 |---|---|
@@ -276,8 +276,11 @@ The Bitcoin Demand Index runs from 0 to 100. For each week it averages three sco
 
 - A week ends when its Friday is over in UTC. For ETFs, it ends with the last U.S. session up to that Friday, so on Thursday if Friday is a market holiday.
 - The page shows the newest week that has all three scores, and says so if that isn't the last one. A week that ended more than four weeks before the last one isn't shown any more.
-- A score needs its whole history without a gap. A missing day, a change in the covered funds or a period without any volume leaves it blank, and then there is no index. Nothing is estimated, left out or given another weight. A gap lasts until the history no longer includes it, which takes about a year, or until the missing day is loaded.
-- CryptoQuant's free plan only offers about the last month. A new database therefore needs about a year of daily fetches before it has an index.
+- **The index can be provisional.** The ETF and futures scores need at least 80% of the values they are ranked among. While some are missing, a reading is ranked among the others, and the page marks the index as provisional and says how many there are. The mark goes away by itself when the history is complete.
+- A missing day is never filled in or counted as zero. It leaves out the values that need it, until it is loaded or too old to matter, which takes about a year. In the on-chain history, one gap leaves the score blank for that long.
+- Only ETF rates of the same funds count, so a launch or closure leaves the ETF score blank for about ten months.
+- Without one of the three scores there is no index. None is left out or given another weight.
+- CryptoQuant's free plan only offers about the last month. A new database therefore needs about nine months of daily fetches before it has an index, and about two more before that index is no longer provisional.
 - The index is very low below 20, low from 20, typical from 40, high from 60 and very high from 80. The label goes by the displayed number, which has one decimal at most. Only displayed numbers are rounded.
 - If a source corrects an older day, the weeks that use it can change.
 
@@ -314,10 +317,11 @@ Each observation has these fields, unrounded:
 | `estimatedDailyChangeBtc`, `estimatedNetFlowBtc` | Change in holdings over one session and over the period |
 | `demandRatePct`, `previousDemandRatePct` | `D[t]` and `D[t−p]` |
 | `momentumPp`, `percentile` | As above |
+| `earlierRates` | How many earlier rates the percentile is ranked among. With fewer than 252, it is provisional |
 | `dailyFlowUsd`, `periodFlowUsd` | Reported dollar flows, for context |
 | `unavailable` | For each field above that is `null`, a `code` and a readable `detail` |
 
-The codes are `insufficient_history`, `missing_report`, `coverage_changed`, `zero_opening_balance`, `comparison_unavailable` and `missing_usd_flow`.
+The codes are `insufficient_history`, `missing_report`, `coverage_changed`, `zero_opening_balance` and `missing_usd_flow`.
 
 `current` adds:
 
@@ -469,7 +473,7 @@ Each input has these fields, unrounded:
 | `value`, `interpretation` | The reading with its sign, and what it means in words |
 | `score`, `previousScore` | Its score, and the one of the week before |
 | `pointsChange` | Its part of `change`. The three add up to it |
-| `history` | How many sessions or days are `needed` without a gap, and how many of them are `available` |
+| `history` | How many earlier values the score is ranked among, as `available`, and how many a `full` history has. With fewer, the score is provisional |
 | `sources` | Where the data came from |
 | `unavailable` | As above |
 
@@ -480,7 +484,7 @@ The invented example, shortened where it says `…`:
 ```jsonc
 {
   "dataMode": "demo",
-  "methodologyVersion": 1,
+  "methodologyVersion": 2,
   "periods": { "etf": 5, "futures": 5, "onchain": 7 },
   "weekEnding": "2026-12-25",
   "score": 70,
@@ -493,7 +497,7 @@ The invented example, shortened where it says `…`:
     {
       "name": "etf", "weight": 0.3333333333333333, "unit": "percent of opening BTC holdings",
       "startDate": "2026-12-18", "endDate": "2026-12-24", "interpretation": "Net accumulation",
-      "history": { "available": 258, "needed": 258 }, "sources": ["Invented example"],
+      "history": { "available": 252, "full": 252 }, "sources": ["Invented example"],
       "value": 0.42, "score": 72, "previousScore": 54, "pointsChange": 6, "unavailable": {}
     } // … futures and onchain
   ],
